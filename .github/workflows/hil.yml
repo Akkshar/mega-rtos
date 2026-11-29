@@ -1,0 +1,52 @@
+# Hardware-in-the-loop (M7): runs on a self-hosted runner with the Mega plugged in.
+# Register the runner with the label `mega2560` and set the repository variable
+# MEGA_PORT (e.g. COM3 or /dev/ttyUSB0). See README.md, "Hardware-in-the-loop CI".
+# tools/hil.py refuses to run while the PREEMPT_RT study is capturing (exit code 3).
+name: hil
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: mega2560
+  cancel-in-progress: false
+
+jobs:
+  hardware:
+    runs-on: [self-hosted, mega2560]
+    env:
+      MEGA_PORT: ${{ vars.MEGA_PORT }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          mkdir -p target/fw target/hil
+          cargo build --release --features bench
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
+          cargo build --release
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
+
+      - name: Context-switch benchmark on the board
+        run: >
+          uv run --no-project --with pyserial python tools/hil.py
+          --elf target/fw/mega-rtos-bench.elf --mode bench
+          --log target/hil/bench.log > target/hil/bench.json
+
+      # The demo runs last, so it's what stays on the board afterwards.
+      - name: Demo checks on the board
+        run: >
+          uv run --no-project --with pyserial python tools/hil.py
+          --elf target/fw/mega-rtos-demo.elf --mode demo --seconds 8
+          --log target/hil/demo.log > target/hil/demo.json
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hil-results
+          path: target/hil/

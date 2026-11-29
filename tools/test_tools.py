@@ -1,0 +1,81 @@
+"""Offline tests for hil.py's parsers and la.py's VCD analysis (no hardware needed).
+
+    python -m unittest discover -s tools -p "test_*.py"
+"""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import hil
+import la
+
+DEMO_LOG = """\
+mega-rtos M5 demo: 5 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+t=1000 ms  busy 4.1%  switches/s=61  stack: idle 40 report 120 blink 60 consumer 90 producer 70 B
+  event 10: woke 36 us after give (worst 52 us)
+t=2000 ms  busy 2.3%  switches/s=58  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
+  event 20: woke 40 us after give (worst 52 us)
+t=3000 ms  busy 2.4%  switches/s=58  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
+"""
+
+BENCH_LOG = """\
+mega-rtos bench: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+bench: yield round trip min 412 avg 455 max 1830 cycles over 1000 rounds (timer read 14 cycles)
+bench: yield round trip min 410 avg 452 max 1824 cycles over 1000 rounds (timer read 14 cycles)
+"""
+
+
+def synthetic_vcd(path: Path):
+    """2 ms tick halves toggling D0 (hardware) with D1 (ISR) 6 us later, and the task ID
+    on D2–D4 alternating 0 (idle) for 900 us and 3 for 100 us each tick."""
+    lines = ["$timescale 250 ns $end", "$scope module logic $end"]
+    lines += [f"$var wire 1 {sym} D{n} $end" for n, sym in enumerate("!\"#$%")]
+    lines += ["$upscope $end", "$enddefinitions $end", "#0 0! 0\" 0# 0$ 0%"]
+    for k in range(1, 200):
+        t = k * 4000  # 1 ms in 250 ns units
+        v = k % 2
+        lines.append(f"#{t} {v}!")
+        lines.append(f"#{t + 24} {v}\"")  # +6 us
+        lines.append(f"#{t + 40} 1# 1$")  # task 3 from +10 us
+        lines.append(f"#{t + 440} 0# 0$")  # back to idle 100 us later
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+class TestHilParsers(unittest.TestCase):
+    def test_demo(self):
+        metrics, checks = hil.check_demo(DEMO_LOG.splitlines(), max_latency_us=1000, max_busy=20)
+        self.assertEqual(metrics["reports"], 3)
+        self.assertEqual(metrics["busy_pct_max"], 2.4)  # the start-up second is skipped
+        self.assertEqual(metrics["stack_used"]["report"], 121)
+        self.assertEqual(metrics["wake_latency_us_worst"], 52)
+        self.assertTrue(all(checks.values()), checks)
+
+    def test_demo_fails_on_deep_stack(self):
+        log = DEMO_LOG.replace("report 121", "report 240")
+        _, checks = hil.check_demo(log.splitlines(), max_latency_us=1000, max_busy=20)
+        self.assertFalse(checks["stack headroom >= 32 B"])
+
+    def test_bench(self):
+        metrics, checks = hil.check_bench(BENCH_LOG.splitlines(), max_round_trip=2000)
+        self.assertEqual(metrics["round_trip_cycles_min"], 410)
+        self.assertEqual(metrics["per_switch_us_min"], 12.81)
+        self.assertTrue(all(checks.values()), checks)
+
+
+class TestVcdAnalysis(unittest.TestCase):
+    def test_synthetic(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t.vcd"
+            synthetic_vcd(path)
+            r = la.analyze(path)
+        self.assertAlmostEqual(r["hw_tick"]["mean_us"], 1000.0, places=3)
+        self.assertAlmostEqual(r["sw_tick"]["stdev_us"], 0.0, places=3)
+        self.assertEqual(r["mega_clock_hz"], 16_000_000)
+        self.assertAlmostEqual(r["isr_latency_us"]["median"], 6.0, places=3)
+        self.assertAlmostEqual(r["tasks"]["3"]["time_pct"], 10.0, delta=0.2)
+        self.assertEqual(r["tasks"]["3"]["runs"], 199)
+
+
+if __name__ == "__main__":
+    unittest.main()

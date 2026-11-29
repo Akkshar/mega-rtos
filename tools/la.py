@@ -1,0 +1,177 @@
+"""Capture the debug pins with the logic analyser and turn the edges into numbers.
+
+Wiring (analyser channel → Mega pin; analyser GND → Mega GND):
+
+    D0 → D11   Timer1 OC1A, toggled by hardware at every tick
+    D1 → D22   toggled by the tick ISR in software
+    D2 → D23   task ID bit 0
+    D3 → D24   task ID bit 1
+    D4 → D25   task ID bit 2
+
+    python tools/la.py capture --out target/la/demo.vcd     # 2 s at 4 MHz via sigrok-cli
+    python tools/la.py analyze target/la/demo.vcd           # prints JSON
+
+What it reports:
+- tick period and jitter, from D1 (software) and D0 (hardware) edge spacing
+- the Mega's real clock, scaling 16 MHz by the D0 period (the analyser's crystal is
+  ~100 ppm, far better than the Mega's resonator)
+- interrupt latency: from each D0 edge to the next D1 edge
+- the task timeline: share of time and number of runs per task ID, from D2–D4
+"""
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+import guard
+
+SIGROK = os.environ.get("SIGROK_CLI", r"C:\Program Files\sigrok\sigrok-cli\sigrok-cli.exe")
+NOMINAL_TICK_S = 1e-3
+F_CPU = 16_000_000
+
+
+def capture(out: Path, seconds: float, rate: str):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        SIGROK, "--driver", "fx2lafw", "--config", f"samplerate={rate}",
+        "--channels", "D0,D1,D2,D3,D4", "--time", f"{int(seconds * 1000)}ms",
+        "--output-format", "vcd", "--output-file", str(out),
+    ]
+    # The analyser sometimes isn't ready on the first try ("No devices found").
+    for attempt in (1, 2, 3):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0 and out.exists() and out.stat().st_size > 0:
+            return
+        print(f"sigrok-cli attempt {attempt}: {result.stderr.strip()[:300]}", file=sys.stderr)
+    sys.exit(2)
+
+
+def parse_vcd(path: Path):
+    """{channel name: [(time_s, value), ...]} from a sigrok VCD file."""
+    ids, timescale, t = {}, None, 0
+    edges = {}
+    units = {"s": 1, "ms": 1e-3, "us": 1e-6, "ns": 1e-9, "ps": 1e-12}
+    with open(path, encoding="ascii", errors="replace") as f:
+        tokens = f.read().split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "$timescale":
+            j = tokens.index("$end", i)
+            spec = "".join(tokens[i + 1:j])
+            num = "".join(c for c in spec if c.isdigit()) or "1"
+            unit = spec[len(num):] if spec.startswith(num) else spec.lstrip("0123456789")
+            timescale = int(num) * units[unit]
+            i = j
+        elif tok == "$var":
+            # $var wire 1 <id> <name> $end
+            ids[tokens[i + 3]] = tokens[i + 4]
+            i += 5
+        elif tok.startswith("#"):
+            t = int(tok[1:]) * timescale
+        elif tok[0] in "01" and tok[1:] in ids:
+            edges.setdefault(ids[tok[1:]], []).append((t, int(tok[0])))
+        i += 1
+    return edges
+
+
+def transitions(series):
+    """Times at which the value actually changed (the first sample is the start value)."""
+    return [t for (t, v), (_, prev) in zip(series[1:], series) if v != prev]
+
+
+def spacing(times):
+    d = [b - a for a, b in zip(times, times[1:])]
+    if not d:
+        return None
+    return {
+        "count": len(d),
+        "mean_us": round(statistics.mean(d) * 1e6, 3),
+        "min_us": round(min(d) * 1e6, 3),
+        "max_us": round(max(d) * 1e6, 3),
+        "stdev_us": round(statistics.pstdev(d) * 1e6, 3),
+    }
+
+
+def analyze(path: Path):
+    edges = parse_vcd(path)
+    hw = transitions(edges.get("D0", []))
+    sw = transitions(edges.get("D1", []))
+    result = {"file": str(path), "hw_tick": spacing(hw), "sw_tick": spacing(sw)}
+
+    if result["hw_tick"]:
+        period = result["hw_tick"]["mean_us"] * 1e-6
+        result["mega_clock_hz"] = round(F_CPU * NOMINAL_TICK_S / period)
+        result["mega_clock_error_pct"] = round((NOMINAL_TICK_S / period - 1) * 100, 3)
+
+    # Interrupt latency: each hardware edge to the first software edge after it.
+    latency = []
+    j = 0
+    for t in hw:
+        while j < len(sw) and sw[j] < t:
+            j += 1
+        if j < len(sw) and sw[j] - t < NOMINAL_TICK_S / 2:
+            latency.append(sw[j] - t)
+    if latency:
+        result["isr_latency_us"] = {
+            "count": len(latency),
+            "min": round(min(latency) * 1e6, 3),
+            "median": round(statistics.median(latency) * 1e6, 3),
+            "max": round(max(latency) * 1e6, 3),
+        }
+
+    # Task timeline from the three ID bits, sampled at every change of any of them.
+    bits = [edges.get(f"D{n}", []) for n in (2, 3, 4)]
+    if all(bits):
+        changes = sorted({t for series in bits for t, _ in series})
+        state = [0, 0, 0]
+        idx = [0, 0, 0]
+        timeline = []
+        for t in changes:
+            for b in range(3):
+                while idx[b] < len(bits[b]) and bits[b][idx[b]][0] <= t:
+                    state[b] = bits[b][idx[b]][1]
+                    idx[b] += 1
+            task = state[0] | state[1] << 1 | state[2] << 2
+            if not timeline or timeline[-1][1] != task:
+                timeline.append((t, task))
+        end = max(series[-1][0] for series in bits)
+        total = end - timeline[0][0]
+        share, runs = {}, {}
+        for (t, task), (t_next, _) in zip(timeline, timeline[1:] + [(end, None)]):
+            share[task] = share.get(task, 0) + (t_next - t)
+            runs[task] = runs.get(task, 0) + 1
+        result["tasks"] = {
+            str(task): {"time_pct": round(share[task] / total * 100, 2), "runs": runs[task]}
+            for task in sorted(share)
+        }
+        result["switches_per_s"] = round((len(timeline) - 1) / total, 1)
+    return result
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("capture")
+    c.add_argument("--out", type=Path, required=True)
+    c.add_argument("--seconds", type=float, default=2.0)
+    c.add_argument("--rate", default="4m", help="sigrok samplerate, e.g. 4m or 2m")
+    c.add_argument("--force", action="store_true", help="skip the PREEMPT_RT busy check")
+    a = sub.add_parser("analyze")
+    a.add_argument("vcd", type=Path)
+    args = ap.parse_args()
+
+    if args.cmd == "capture":
+        guard.check(args.force)
+        capture(args.out, args.seconds, args.rate)
+        print(f"captured {args.out}")
+    else:
+        print(json.dumps(analyze(args.vcd), indent=2))
+
+
+if __name__ == "__main__":
+    main()

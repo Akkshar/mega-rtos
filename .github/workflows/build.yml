@@ -1,0 +1,35 @@
+# Runs on GitHub's machines: builds both firmware images and runs the offline tool tests.
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: AVR linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-avr avr-libc binutils-avr
+
+      - name: Rust nightly + rust-src (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Build the demo and the benchmark
+        run: |
+          mkdir -p target/fw
+          cargo build --release
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
+          cargo build --release --features bench
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
+          avr-size target/fw/*.elf
+
+      - name: Tool tests
+        run: python3 -m unittest discover -s tools -p "test_*.py" -v
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: target/fw/*.elf
