@@ -81,8 +81,8 @@ Each milestone ends with a number you measured, not just "it works".
 - [ ] **M7: hardware-in-the-loop CI.** The Mega lives on the Pi; a self-hosted runner flashes it
   on every push and checks serial output plus analyser timings.
   *Workflows ready*: `.github/workflows/build.yml` (GitHub-hosted: both builds + tool tests) and
-  `hil.yml` (self-hosted runner labelled `mega2560`: flash, run, check). Needs a GitHub remote and a
-  registered runner.
+  `hil.yml` (self-hosted runner labelled `mega2560`: flash, run, check). `hil.yml` is manual-only
+  (Actions → hil → Run workflow) until a runner is registered.
 
 ## Measuring (M6) and testing (M7)
 
