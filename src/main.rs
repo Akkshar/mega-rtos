@@ -1,24 +1,46 @@
-//! mega-rtos, milestone M0: prove the toolchain end to end.
+//! mega-rtos, milestone M1: our own GPIO and UART drivers.
 //!
-//! Blinks the on-board LED (D13 = PB7) and prints a counter over USB serial
-//! at 57600 baud. Later milestones replace `arduino_hal` with your own
-//! register-level drivers and grow this into a preemptive scheduler.
-//! See README.md for the roadmap.
+//! Same behaviour as M0 (blink D13, print a counter at 57600 baud), but the LED and
+//! the serial port are now driven through their registers (`led.rs`, `uart.rs`)
+//! instead of `arduino_hal`'s pin and serial types. `arduino_hal` still provides the
+//! entry point, the peripheral singletons and `delay_ms`; M2 replaces the delay with
+//! a timer interrupt. See README.md for the roadmap.
 
 #![no_std]
 #![no_main]
 
+mod led;
+mod uart;
+
 use arduino_hal::prelude::*;
 use panic_halt as _;
+
+const BAUD: u32 = 57_600;
 
 #[arduino_hal::entry]
 fn main() -> ! {
     let dp = arduino_hal::Peripherals::take().unwrap();
-    let pins = arduino_hal::pins!(dp);
-    let mut serial = arduino_hal::default_serial!(dp, pins, 57600);
-    let mut led = pins.d13.into_output();
+    let mut serial = uart::Uart0::new(dp.USART0, BAUD);
+    let mut led = led::Led::new(dp.PORTB);
 
-    ufmt::uwriteln!(&mut serial, "mega-rtos M0: toolchain OK").unwrap_infallible();
+    // Baud error in hundredths of a percent, integer-only (no floats on this CPU).
+    let actual = serial.actual_baud();
+    let err = (actual as i32 - BAUD as i32) * 10_000 / BAUD as i32;
+    let sign = if err < 0 { "-" } else { "+" };
+    let err = err.unsigned_abs();
+    ufmt::uwriteln!(&mut serial, "mega-rtos M1: own GPIO + UART drivers").unwrap_infallible();
+    ufmt::uwriteln!(
+        &mut serial,
+        "UBRR0={} -> {} baud ({}{}.{}{}% vs {})",
+        serial.ubrr(),
+        actual,
+        sign,
+        err / 100,
+        (err / 10) % 10,
+        err % 10,
+        BAUD
+    )
+    .unwrap_infallible();
 
     let mut n: u32 = 0;
     loop {
