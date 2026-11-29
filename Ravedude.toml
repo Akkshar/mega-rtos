@@ -1,0 +1,7 @@
+[general]
+board = "mega2560"
+# After flashing, open the serial console at 57600 baud.
+open-console = true
+serial-baudrate = 57600
+# If ravedude can't find the board, set the port by hand, e.g.:
+# port = "COM5"

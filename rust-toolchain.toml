@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned to the nightly that avr-hal-template @637b873 uses (AVR needs build-std).
+channel = "nightly-2026-10-31"
+components = ["rust-src"]
+profile = "minimal"

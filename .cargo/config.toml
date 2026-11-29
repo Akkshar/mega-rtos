@@ -1,0 +1,11 @@
+[build]
+target = "avr-none"
+rustflags = ["-C", "target-cpu=atmega2560"]
+rustdocflags = ["-C", "target-cpu=atmega2560"]
+
+[target.'cfg(target_arch = "avr")']
+# `cargo run` flashes the board and opens a serial console (settings in Ravedude.toml).
+runner = "ravedude"
+
+[unstable]
+build-std = ["core"]
