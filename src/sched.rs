@@ -1,0 +1,324 @@
+//! M5: a preemptive fixed-priority scheduler with sleep, semaphores and an idle task.
+//!
+//! Every task is Ready, Sleeping (until a tick count) or Blocked (on a semaphore). The
+//! scheduler always runs the highest-priority Ready task; tasks of equal priority take
+//! turns, `SLICE` ticks each. The idle task has priority 0 and never blocks, so there
+//! is always something to run, and it puts the CPU to sleep until the next interrupt.
+//!
+//! A switch pushes the outgoing task's entire CPU state onto its own stack, stores the
+//! stack pointer, loads the next task's stack pointer and pops *its* state back. Since
+//! the program counter is on the stack too (as a return address), `ret` lands wherever
+//! that task stopped. A context switch is just "swap SP".
+//!
+//! Saved frame, from the top of a task's stack downwards (38 bytes):
+//!
+//!   return address  3 bytes   the ATmega2560's PC is 17 bits, so `call` pushes 3
+//!   r0              1
+//!   SREG            1          status flags, including I (interrupts enabled)
+//!   r1 … r31        31
+//!   RAMPZ, EIND     2          extended address bits for flash reads / indirect calls
+//!
+//! Both ways into a switch build that same frame, so either can resume a task the
+//! other one suspended:
+//!
+//! - `yield_now()`: the task calls it; the frame's return address is the caller.
+//! - the tick ISR: `__vector_17` is just `call preempt; reti`. `preempt` saves the
+//!   frame, whose return address points at that `reti`. A preempted task therefore
+//!   resumes into `reti`, which re-enables interrupts and returns to wherever the
+//!   interrupt hit it. (FreeRTOS's AVR port uses the same trick.)
+//!
+//! `sleep_until`, `Semaphore::take` and `Semaphore::give` change task states and then
+//! yield *inside* `interrupt::free`. The yield saves SREG with I clear, so when the task
+//! is switched back in it is still inside its critical section, and the tick can't
+//! slip in between "mark myself sleeping" and "switch away".
+
+use crate::{probe, tick};
+use arduino_hal::pac::CPU;
+use avr_device::interrupt;
+use core::arch::{asm, naked_asm};
+use core::cell::UnsafeCell;
+use core::ptr::{addr_of, null};
+
+pub const STACK_SIZE: usize = 256;
+pub type Stack = [u8; STACK_SIZE];
+
+/// The demo runs five tasks; the `bench` build runs idle plus a ping-pong pair.
+pub const TASKS: usize = if cfg!(feature = "bench") { 3 } else { 5 };
+/// Task 0 must be `idle`, spawned at priority 0.
+pub const IDLE: usize = 0;
+/// Ticks a task may run before an equal-priority task gets a turn.
+pub const SLICE: u8 = 5;
+const MAIN: usize = TASKS; // the boot context; parked forever once `start` runs
+const FRAME: usize = 38;
+const PAINT: u8 = 0xA5;
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Ready,
+    Sleeping,
+    Blocked,
+}
+
+static mut STACKS: [Stack; TASKS] = [[0; STACK_SIZE]; TASKS];
+
+// Written only by `spawn` (before interrupts are enabled) or with interrupts off
+// (the tick ISR, the yield path, and the critical sections below).
+static mut SAVED_SP: [u16; TASKS + 1] = [0; TASKS + 1];
+static mut BASE: [*const u8; TASKS] = [null(); TASKS];
+static mut PRIO: [u8; TASKS] = [0; TASKS];
+static mut STATE: [State; TASKS] = [State::Ready; TASKS];
+static mut WAKE_AT: [u32; TASKS] = [0; TASKS];
+static mut WAITING_ON: [*const Semaphore; TASKS] = [null(); TASKS];
+static mut CURRENT: usize = MAIN;
+static mut SLICE_LEFT: u8 = SLICE;
+static mut SWITCHES: u32 = 0;
+static mut IDLE_TICKS: u32 = 0;
+
+/// Pushes r0, SREG (then clears I), r1–r31, RAMPZ and EIND, sets r1 = 0 as compiled
+/// code expects, and leaves the stack pointer in r25:r24 as the first argument.
+macro_rules! save_context {
+    () => {
+        concat!(
+            "push r0\n", "in r0, 0x3f\n", "cli\n", "push r0\n",
+            "push r1\n", "push r2\n", "push r3\n", "push r4\n", "push r5\n", "push r6\n",
+            "push r7\n", "push r8\n", "push r9\n", "push r10\n", "push r11\n", "push r12\n",
+            "push r13\n", "push r14\n", "push r15\n", "push r16\n", "push r17\n", "push r18\n",
+            "push r19\n", "push r20\n", "push r21\n", "push r22\n", "push r23\n", "push r24\n",
+            "push r25\n", "push r26\n", "push r27\n", "push r28\n", "push r29\n", "push r30\n",
+            "push r31\n",
+            "in r0, 0x3b\n", "push r0\n", // RAMPZ
+            "in r0, 0x3c\n", "push r0\n", // EIND
+            "clr r1\n",
+            "in r24, 0x3d\n", "in r25, 0x3e\n", // SPL, SPH
+        )
+    };
+}
+
+/// Loads the stack pointer returned in r25:r24 and pops the frame in reverse.
+/// Interrupts are off until SREG is restored, so the two-byte SP write is atomic.
+macro_rules! restore_context {
+    () => {
+        concat!(
+            "out 0x3d, r24\n", "out 0x3e, r25\n",
+            "pop r0\n", "out 0x3c, r0\n",
+            "pop r0\n", "out 0x3b, r0\n",
+            "pop r31\n", "pop r30\n", "pop r29\n", "pop r28\n", "pop r27\n", "pop r26\n",
+            "pop r25\n", "pop r24\n", "pop r23\n", "pop r22\n", "pop r21\n", "pop r20\n",
+            "pop r19\n", "pop r18\n", "pop r17\n", "pop r16\n", "pop r15\n", "pop r14\n",
+            "pop r13\n", "pop r12\n", "pop r11\n", "pop r10\n", "pop r9\n", "pop r8\n",
+            "pop r7\n", "pop r6\n", "pop r5\n", "pop r4\n", "pop r3\n", "pop r2\n", "pop r1\n",
+            "pop r0\n", "out 0x3f, r0\n", "pop r0\n",
+        )
+    };
+}
+
+/// Prepares task `id` (on stack `STACKS[id]`) so the first switch to it "returns"
+/// into `entry`. Higher `prio` wins. Every id below `TASKS` must be spawned.
+///
+/// SAFETY: must run before interrupts are enabled, once per id.
+pub unsafe fn spawn(id: usize, prio: u8, entry: extern "C" fn() -> !) {
+    unsafe {
+        let base = (&raw mut STACKS[id]) as *mut u8;
+        // Painting the stack lets `stack_used` find the high-water mark later.
+        core::ptr::write_bytes(base, PAINT, STACK_SIZE);
+        let top = base.add(STACK_SIZE - 1);
+
+        // AVR function pointers are word addresses, and `call` stores the return
+        // address big-endian going down: low byte on top, then high, then bits 16+.
+        let pc = entry as usize;
+        *top = pc as u8;
+        *top.sub(1) = (pc >> 8) as u8;
+        *top.sub(2) = 0; // bits 16–21: our code lives in the first 128 KB
+        *top.sub(3) = 0; // r0
+        *top.sub(4) = 0x80; // SREG: only I set, so the task starts with interrupts on
+        for i in 5..FRAME {
+            *top.sub(i) = 0; // r1 … r31, RAMPZ, EIND; r1 must be 0 for compiled code
+        }
+
+        // SP points at the next free byte, one below the last byte pushed.
+        SAVED_SP[id] = top.sub(FRAME) as u16;
+        BASE[id] = base;
+        PRIO[id] = prio;
+        STATE[id] = State::Ready;
+    }
+}
+
+/// Starts the highest-priority task. The boot context (`main`) is never resumed.
+pub fn start() -> ! {
+    yield_now();
+    unreachable!()
+}
+
+/// Gives up the CPU to an equal- or higher-priority Ready task, if there is one.
+#[unsafe(naked)]
+pub extern "C" fn yield_now() {
+    naked_asm!(save_context!(), "call {f}", restore_context!(), "ret", f = sym next_task);
+}
+
+/// Timer1 compare match A (vector 17). It replaces the weak default from the C
+/// runtime. The CPU has pushed the interrupted PC and cleared I before getting here.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __vector_17() {
+    naked_asm!("call {p}", "reti", p = sym preempt);
+}
+
+#[unsafe(naked)]
+extern "C" fn preempt() {
+    naked_asm!(save_context!(), "call {f}", restore_context!(), "ret", f = sym on_tick);
+}
+
+/// Runs with interrupts off and the interrupted task's state on its stack.
+extern "C" fn on_tick(sp: u16) -> u16 {
+    tick::advance();
+    probe::toggle_tick();
+    unsafe {
+        if CURRENT == MAIN {
+            return sp; // `start` hasn't switched to the first task yet
+        }
+        if CURRENT == IDLE {
+            IDLE_TICKS = IDLE_TICKS.wrapping_add(1);
+        }
+
+        let now = tick::now();
+        let mut switch = false;
+        for t in 0..TASKS {
+            if STATE[t] == State::Sleeping && now.wrapping_sub(WAKE_AT[t]) as i32 >= 0 {
+                STATE[t] = State::Ready;
+                switch |= PRIO[t] > PRIO[CURRENT];
+            }
+        }
+        SLICE_LEFT = SLICE_LEFT.saturating_sub(1);
+        // At the end of a slice, `next_task` hands over to an equal-priority task if
+        // there is one and otherwise picks this task again with a fresh slice.
+        if switch || SLICE_LEFT == 0 {
+            return next_task(sp);
+        }
+    }
+    sp // same task carries on: restore exactly what we saved
+}
+
+/// Stores the outgoing SP, picks the next task and returns its SP. Called with
+/// interrupts off, from the yield path or the tick.
+extern "C" fn next_task(sp: u16) -> u16 {
+    unsafe {
+        SAVED_SP[CURRENT] = sp;
+        let next = pick();
+        if next != CURRENT {
+            SWITCHES = SWITCHES.wrapping_add(1);
+            CURRENT = next;
+            probe::show_task(next);
+        }
+        SLICE_LEFT = SLICE;
+        SAVED_SP[CURRENT]
+    }
+}
+
+/// The highest-priority Ready task. Equal priorities are scanned starting just after
+/// the current task, so they rotate; the current task itself comes last.
+unsafe fn pick() -> usize {
+    unsafe {
+        let first = if CURRENT == MAIN { 0 } else { CURRENT + 1 };
+        let mut best = IDLE;
+        let mut found = false;
+        for i in 0..TASKS {
+            let t = (first + i) % TASKS;
+            if STATE[t] == State::Ready && (!found || PRIO[t] > PRIO[best]) {
+                best = t;
+                found = true;
+            }
+        }
+        best
+    }
+}
+
+/// Sleeps until tick `deadline`, letting lower-priority tasks run meanwhile.
+/// Returns at once if the deadline has already passed.
+pub fn sleep_until(deadline: u32) {
+    interrupt::free(|_| unsafe {
+        if tick::reached(deadline) {
+            return;
+        }
+        WAKE_AT[CURRENT] = deadline;
+        STATE[CURRENT] = State::Sleeping;
+        yield_now(); // resumes here, still inside the critical section, once woken
+    });
+}
+
+/// The idle task: runs only when nothing else is Ready, and halts the CPU until the
+/// next interrupt (the tick, at the latest) instead of spinning.
+pub extern "C" fn idle() -> ! {
+    // SAFETY: only the idle task touches SMCR. "Idle" sleep keeps the timers and
+    // UART running, so the tick still wakes us.
+    unsafe { CPU::steal() }.smcr().write(|w| w.sm().idle().se().set_bit());
+    loop {
+        // SAFETY: interrupts are on (tasks start with I set), so a wake-up will come.
+        unsafe { asm!("sleep") };
+    }
+}
+
+/// A counting semaphore. `take` blocks while the count is 0; `give` increments it and
+/// wakes the tasks waiting on it, switching at once if one outranks the caller.
+/// With an initial count of 1 it works as a lock.
+pub struct Semaphore {
+    count: UnsafeCell<u8>,
+}
+
+// SAFETY: `count` is only touched inside interrupt::free.
+unsafe impl Sync for Semaphore {}
+
+impl Semaphore {
+    pub const fn new(count: u8) -> Self {
+        Semaphore { count: UnsafeCell::new(count) }
+    }
+
+    pub fn take(&self) {
+        interrupt::free(|_| unsafe {
+            while *self.count.get() == 0 {
+                STATE[CURRENT] = State::Blocked;
+                WAITING_ON[CURRENT] = self;
+                yield_now(); // resumes here once a `give` has woken us
+            }
+            *self.count.get() -= 1;
+        });
+    }
+
+    pub fn give(&self) {
+        interrupt::free(|_| unsafe {
+            *self.count.get() = (*self.count.get()).saturating_add(1);
+            let mut outranked = false;
+            for t in 0..TASKS {
+                if STATE[t] == State::Blocked && WAITING_ON[t] == self as *const _ {
+                    STATE[t] = State::Ready;
+                    WAITING_ON[t] = null();
+                    outranked |= PRIO[t] > PRIO[CURRENT];
+                }
+            }
+            if outranked {
+                yield_now();
+            }
+        });
+    }
+}
+
+/// Context switches so far. With preemption a task can be interrupted halfway
+/// through reading these four bytes, so the read needs a critical section.
+pub fn switches() -> u32 {
+    interrupt::free(|_| unsafe { SWITCHES })
+}
+
+/// Ticks during which the idle task was running, i.e. the CPU had nothing to do.
+pub fn idle_ticks() -> u32 {
+    interrupt::free(|_| unsafe { IDLE_TICKS })
+}
+
+/// Deepest stack use of task `id` so far, found by counting untouched paint bytes
+/// from the bottom of its stack.
+pub fn stack_used(id: usize) -> usize {
+    let base = unsafe { *addr_of!(BASE[id]) };
+    let mut untouched = 0;
+    while untouched < STACK_SIZE && unsafe { *base.add(untouched) } == PAINT {
+        untouched += 1;
+    }
+    STACK_SIZE - untouched
+}

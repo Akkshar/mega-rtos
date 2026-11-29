@@ -46,18 +46,78 @@ Each milestone ends with a number you measured, not just "it works".
   increments a tick counter and toggles D22. Measure period and jitter on the analyser.
   *Learn:* interrupts, critical sections (a `u32` tick isn't atomic on an 8-bit CPU), ISR latency.
   Reference: avr-hal's `examples/arduino-uno/src/bin/uno-millis.rs`.
+  *Code done 2026-11-29* (`src/tick.rs`; `delay_ms` gone, fixed-step deadlines): 2596 B flash, 71 B RAM.
+  Serial check against the laptop's clock over 31.75 s: the board counted 31 500 ms, so its clock runs
+  **≈ −0.80 % (−7 950 ppm)**, i.e. ~15.87 MHz. That's a ceramic resonator, not a crystal.
+  **Still to do:** the analyser measurement of the D22 period and jitter (it was busy with a
+  PREEMPT_RT capture). Since M6, Timer1 also toggles D11 in hardware for the ISR-latency measurement.
 - [ ] **M3: context switch (cooperative).** Two tasks, each with its own stack (~256 B), and a
   `yield_now()` that saves r0–r31 + SREG, swaps SP, and restores.
   *Learn:* the AVR calling convention (call-saved r2–r17, r28–r29), naked functions + `naked_asm!`
   (AVR asm needs `#![feature(asm_experimental_arch)]`). **Gotcha:** the ATmega2560 has a 17-bit PC,
   so calls and interrupts push **3** return-address bytes, not 2, and EIND matters for `eicall`/`eijmp`.
+  *Code done 2026-11-29* (`src/sched.rs`): a naked `yield_now` saves a 38-byte frame (3-byte return
+  address, r0, SREG, r1–r31, RAMPZ, EIND), and `spawn` builds a fake one so the first switch "returns"
+  into the task. Checked in the disassembly: AVR function pointers are **word** addresses (`blink` at
+  byte 0x06B6 is passed as 0x035B). Superseded by M4/M5 in the same files before it was flashed.
 - [ ] **M4: preemption.** Switch tasks from the Timer1 ISR: round-robin first, then fixed priorities.
-  Write the running task's ID to PORTA (D22–D29) so the analyser shows a scheduler timeline.
+  Write the running task's ID to PORTA (D23–D25) so the analyser shows a scheduler timeline.
+  *Code done 2026-11-29*: the Timer1 vector is our own naked `__vector_17` = `call preempt; reti`, and
+  `preempt` saves the same frame as `yield_now`, so either path can resume a task the other suspended.
+  A preempted task resumes into that `reti`, which turns interrupts back on (FreeRTOS's AVR trick).
+  Verified: vector 17 jumps to it, and `preempt` pushes and pops 35 registers each. Priorities moved
+  to M5, because they need tasks that can actually sleep.
 - [ ] **M5: primitives.** `sleep(ticks)`, a semaphore/mutex, and an idle task that uses sleep mode.
+  *Code done 2026-11-29*: fixed priorities (highest Ready task runs, equal priorities share 5 ms
+  slices), task states Ready/Sleeping/Blocked, `sleep_until`, a counting `Semaphore` (used as a lock
+  for the UART), and an idle task that executes `sleep` and counts idle ticks for a CPU-load figure.
+  State changes and the following yield happen inside one `interrupt::free`: the saved SREG has I
+  clear, so a woken task is still inside its critical section. Demo in `src/demo.rs` (see its table).
+  7492 B flash, 1555 B RAM. **Not yet run on the board.**
 - [ ] **M6: measure and write up.** Context-switch time (cycles), ISR entry latency, tick jitter,
   cooperative vs preemptive. Put the numbers and analyser screenshots in this README.
+  *Tools ready*: `--features bench` (switch cost in cycles via Timer3), D11 driven by Timer1 hardware
+  for ISR latency, `tools/la.py` and `tools/hil.py` (see below). **Numbers not measured yet.**
 - [ ] **M7: hardware-in-the-loop CI.** The Mega lives on the Pi; a self-hosted runner flashes it
   on every push and checks serial output plus analyser timings.
+  *Workflows ready*: `.github/workflows/build.yml` (GitHub-hosted: both builds + tool tests) and
+  `hil.yml` (self-hosted runner labelled `mega2560`: flash, run, check). Needs a GitHub remote and a
+  registered runner.
+
+## Measuring (M6) and testing (M7)
+
+| Analyser channel | Mega pin | Signal |
+|---|---|---|
+| D0 | D11 (OC1A) | Timer1 toggles it **in hardware** at every tick |
+| D1 | D22 | the tick ISR toggles it in software |
+| D2–D4 | D23–D25 | running task ID, bits 0–2 |
+| GND | GND | |
+
+```bash
+# Firmware images (demo, and the context-switch benchmark)
+cargo build --release && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
+cargo build --release --features bench && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
+
+# Flash, read the serial output, check the numbers, print JSON (exit 0 = pass)
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-demo.elf --mode demo
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
+
+# Logic analyser: 2 s at 4 MHz, then tick jitter, real clock, ISR latency, task timeline
+python tools/la.py capture --out target/la/demo.vcd
+python tools/la.py analyze target/la/demo.vcd
+
+# Offline tests for the tools (also run in CI)
+python -m unittest discover -s tools -p "test_*.py"
+```
+
+Both tools refuse to run (exit 3) while `campaign.py` or `sigrok-cli` from the PREEMPT_RT study is
+running (`tools/guard.py`); `--force` overrides. That rule exists because the Mega was flashed during
+one of the study's analyser captures on 2026-11-29.
+
+**Hardware-in-the-loop CI setup:** push this repo to GitHub, add a self-hosted runner on the machine
+the Mega is plugged into (Settings → Actions → Runners) with the extra label `mega2560`, and set the
+repository variable `MEGA_PORT` (e.g. `COM3`). The runner needs Rust (via `rust-toolchain.toml`),
+`avr-gcc`/`avrdude`, `uv`, and bash (Git Bash on Windows).
 
 Clock check: clone boards often run the ATmega2560 from a ceramic resonator, not a crystal. Measure the
 real tick rate against the analyser before you trust any absolute timing.
