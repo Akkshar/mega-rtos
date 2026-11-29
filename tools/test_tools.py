@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import guard
 import hil
 import la
 
@@ -75,6 +76,18 @@ class TestVcdAnalysis(unittest.TestCase):
         self.assertAlmostEqual(r["isr_latency_us"]["median"], 6.0, places=3)
         self.assertAlmostEqual(r["tasks"]["3"]["time_pct"], 10.0, delta=0.2)
         self.assertEqual(r["tasks"]["3"]["runs"], 199)
+
+
+class TestGuard(unittest.TestCase):
+    def test_study_processes(self):
+        self.assertTrue(guard._is_busy("python.exe", r"python -u harness\chain.py blocks\a.json --attended"))
+        self.assertTrue(guard._is_busy("python3.12.exe", "python harness/campaign.py blocks/a.json"))
+        self.assertTrue(guard._is_busy("sigrok-cli.exe", "sigrok-cli --driver fx2lafw"))
+
+    def test_bystanders(self):
+        # A shell whose command line only mentions the scripts must not count.
+        self.assertFalse(guard._is_busy("bash.exe", "while tasklist | grep chain.py; do sleep 15; done"))
+        self.assertFalse(guard._is_busy("python.exe", "python tools/hil.py --mode demo"))
 
 
 if __name__ == "__main__":

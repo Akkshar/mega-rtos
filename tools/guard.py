@@ -1,20 +1,26 @@
 """Refuse to touch the Mega or the logic analyser while the PREEMPT_RT study is capturing.
 
 The study (../preempt-rt-ros2) drives the same logic analyser from campaign.py through
-sigrok-cli, and extra USB traffic during one of its captures can corrupt the run. Both
-tools here call `check()` first; `--force` skips it.
+sigrok-cli, and extra USB traffic during one of its captures can corrupt the run.
+chain.py runs several campaign blocks back to back, so between two blocks only chain.py
+is alive and the next capture is minutes away. Both tools here call `check()` first;
+`--force` skips it.
 """
 
 import platform
 import subprocess
 import sys
 
+STUDY_SCRIPTS = ("campaign.py", "chain.py")
+
 
 def _is_busy(name: str, cmd: str) -> bool:
-    """A Python process running campaign.py, or sigrok-cli itself. Matching on the
-    program name keeps shells that merely mention these words from counting."""
+    """A Python process running one of STUDY_SCRIPTS, or sigrok-cli itself. Matching on
+    the program name keeps shells that merely mention these words from counting."""
     name = name.lower()
-    return (name.startswith("python") and "campaign.py" in cmd) or name.startswith("sigrok-cli")
+    if name.startswith("sigrok-cli"):
+        return True
+    return name.startswith("python") and any(script in cmd for script in STUDY_SCRIPTS)
 
 
 def busy_processes():
