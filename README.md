@@ -42,16 +42,19 @@ Each milestone ends with a number you measured, not just "it works".
   (inside the ~±2 % a UART tolerates); the LED toggles with one store to PINB (a 1 in PINx flips
   PORTx). 2506 B flash, 69 B RAM. `arduino_hal` still supplies the entry point, the peripheral
   singletons and `delay_ms`. Not yet checked on the analyser: the real bit time on TX.
-- [ ] **M2: timebase.** Timer1 in CTC mode at 1 kHz (prescaler 64 → OCR1A = 249), an ISR that
+- [x] **M2: timebase.** Timer1 in CTC mode at 1 kHz (prescaler 64 → OCR1A = 249), an ISR that
   increments a tick counter and toggles D22. Measure period and jitter on the analyser.
   *Learn:* interrupts, critical sections (a `u32` tick isn't atomic on an 8-bit CPU), ISR latency.
   Reference: avr-hal's `examples/arduino-uno/src/bin/uno-millis.rs`.
   *Code done 2026-11-29* (`src/tick.rs`; `delay_ms` gone, fixed-step deadlines): 2596 B flash, 71 B RAM.
   Serial check against the laptop's clock over 31.75 s: the board counted 31 500 ms, so its clock runs
   **≈ −0.80 % (−7 950 ppm)**, i.e. ~15.87 MHz. That's a ceramic resonator, not a crystal.
-  **Still to do:** the analyser measurement of the D22 period and jitter (it was busy with a
-  PREEMPT_RT capture). Since M6, Timer1 also toggles D11 in hardware for the ISR-latency measurement.
-- [ ] **M3: context switch (cooperative).** Two tasks, each with its own stack (~256 B), and a
+  Since M6, Timer1 also toggles D11 in hardware for the ISR-latency measurement.
+  *Measured on the analyser 2026-12-07* (4 MHz, 2 s, 1 984 ticks): the tick period is **1 008.11 µs**
+  on both D11 (hardware) and D22 (ISR). The hardware edges vary only by the analyser's 0.25 µs sample
+  step; the ISR's by 0.75 µs peak to peak (1 007.75–1 008.50 µs, σ 0.12 µs). Against the analyser's
+  crystal the Mega's clock is **15.871 MHz (−0.80 %)**, agreeing with the serial check.
+- [x] **M3: context switch (cooperative).** Two tasks, each with its own stack (~256 B), and a
   `yield_now()` that saves r0–r31 + SREG, swaps SP, and restores.
   *Learn:* the AVR calling convention (call-saved r2–r17, r28–r29), naked functions + `naked_asm!`
   (AVR asm needs `#![feature(asm_experimental_arch)]`). **Gotcha:** the ATmega2560 has a 17-bit PC,
@@ -60,24 +63,44 @@ Each milestone ends with a number you measured, not just "it works".
   address, r0, SREG, r1–r31, RAMPZ, EIND), and `spawn` builds a fake one so the first switch "returns"
   into the task. Checked in the disassembly: AVR function pointers are **word** addresses (`blink` at
   byte 0x06B6 is passed as 0x035B). Superseded by M4/M5 in the same files before it was flashed.
-- [ ] **M4: preemption.** Switch tasks from the Timer1 ISR: round-robin first, then fixed priorities.
+  *Ran on the board 2026-12-07*: the `bench` build's two tasks do nothing but `yield_now()` to each
+  other (cost under M6).
+- [x] **M4: preemption.** Switch tasks from the Timer1 ISR: round-robin first, then fixed priorities.
   Write the running task's ID to PORTA (D23–D25) so the analyser shows a scheduler timeline.
   *Code done 2026-11-29*: the Timer1 vector is our own naked `__vector_17` = `call preempt; reti`, and
   `preempt` saves the same frame as `yield_now`, so either path can resume a task the other suspended.
   A preempted task resumes into that `reti`, which turns interrupts back on (FreeRTOS's AVR trick).
   Verified: vector 17 jumps to it, and `preempt` pushes and pops 35 registers each. Priorities moved
   to M5, because they need tasks that can actually sleep.
-- [ ] **M5: primitives.** `sleep(ticks)`, a semaphore/mutex, and an idle task that uses sleep mode.
+  *Ran on the board 2026-12-07*: the D23–D25 timeline shows every demo task at its expected rate (M6).
+- [x] **M5: primitives.** `sleep(ticks)`, a semaphore/mutex, and an idle task that uses sleep mode.
   *Code done 2026-11-29*: fixed priorities (highest Ready task runs, equal priorities share 5 ms
   slices), task states Ready/Sleeping/Blocked, `sleep_until`, a counting `Semaphore` (used as a lock
   for the UART), and an idle task that executes `sleep` and counts idle ticks for a CPU-load figure.
   State changes and the following yield happen inside one `interrupt::free`: the saved SREG has I
   clear, so a woken task is still inside its critical section. Demo in `src/demo.rs` (see its table).
-  7492 B flash, 1555 B RAM. **Not yet run on the board.**
+  7492 B flash, 1555 B RAM.
+  *Ran on the board 2026-12-07* (`tools/hil.py --mode demo`, 7 s): all 6 checks pass. CPU busy
+  2.6 %, 37 switches/s, the consumer wakes **156 µs** after each give (the same on all 70 events: the
+  higher-priority producer finishes and sleeps first, then one switch), deepest stack 159 of 256 B
+  (`report`).
 - [ ] **M6: measure and write up.** Context-switch time (cycles), ISR entry latency, tick jitter,
   cooperative vs preemptive. Put the numbers and analyser screenshots in this README.
-  *Tools ready*: `--features bench` (switch cost in cycles via Timer3), D11 driven by Timer1 hardware
-  for ISR latency, `tools/la.py` and `tools/hil.py` (see below). **Numbers not measured yet.**
+  *Tools*: `--features bench` (switch cost in cycles via Timer3), D11 driven by Timer1 hardware
+  for ISR latency, `tools/la.py` and `tools/hil.py` (see below). *Measured 2026-12-07*:
+
+  | What | Result |
+  |---|---|
+  | Context switch: one `yield_now()` round trip (two switches plus the other task's loop), Timer3 cycle counter, 62 000 rounds | min **1 464** cycles, avg 1 500, max 1 844 → about **730 cycles = 45.7 µs per switch** at 16 MHz |
+  | A tick interrupt landing inside a round | about 380 cycles extra (the max) |
+  | ISR latency: D11 compare-match edge → D22 toggled in the handler | min 9.5, median **10.0**, max 10.25 µs (about 150–163 cycles at 15.87 MHz) |
+  | Tick jitter | D11 (hardware): within one 0.25 µs sample; D22 (ISR): 0.75 µs peak to peak |
+  | Task timeline, 2 s on D23–D25 | idle 97.0 %; `report` 2 runs, `blink` 8, `consumer` 20, `producer` 20; 37.5 switches/s |
+
+  The handler's toggle comes after `preempt` saves the whole 38-byte frame, which is about 77 of the
+  ~160 latency cycles. **Still to do:** a breakdown of the 730-cycle switch (the frame save and
+  restore is roughly 150; `pick()` calls the 32-bit software multiply `__mulsi3` on every pass of its
+  loop, for `% TASKS`), cooperative vs preemptive, and analyser screenshots.
 - [ ] **M7: hardware-in-the-loop CI.** The Mega lives on the Pi; a self-hosted runner flashes it
   on every push and checks serial output plus analyser timings.
   *Workflows ready*: `.github/workflows/build.yml` (GitHub-hosted: both builds + tool tests) and
@@ -86,12 +109,14 @@ Each milestone ends with a number you measured, not just "it works".
 
 ## Measuring (M6) and testing (M7)
 
-| Analyser channel | Mega pin | Signal |
+| Analyser channel (silkscreen) | Mega pin | Signal |
 |---|---|---|
-| D0 | D11 (OC1A) | Timer1 toggles it **in hardware** at every tick |
-| D1 | D22 | the tick ISR toggles it in software |
-| D2–D4 | D23–D25 | running task ID, bits 0–2 |
-| GND | GND | |
+| D5 (CH6) | D11 (OC1A) | Timer1 toggles it **in hardware** at every tick |
+| D1 (CH2) | D22 | the tick ISR toggles it in software |
+| D2–D4 (CH3–CH5) | D23–D25 | running task ID, bits 0–2 |
+
+D0 (CH1) and the analyser's GND lead stay on the Raspberry Pi for the PREEMPT_RT study, so nothing
+moves on the Pi's header. The Mega shares ground with the analyser through the laptop's USB.
 
 ```bash
 # Firmware images (demo, and the context-switch benchmark)

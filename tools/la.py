@@ -1,21 +1,25 @@
 """Capture the debug pins with the logic analyser and turn the edges into numbers.
 
-Wiring (analyser channel → Mega pin; analyser GND → Mega GND):
+Wiring (analyser channel → Mega pin):
 
-    D0 → D11   Timer1 OC1A, toggled by hardware at every tick
+    D5 → D11   Timer1 OC1A, toggled by hardware at every tick
     D1 → D22   toggled by the tick ISR in software
     D2 → D23   task ID bit 0
     D3 → D24   task ID bit 1
     D4 → D25   task ID bit 2
 
+D0 (silkscreen CH1) and the analyser's GND lead stay on the Raspberry Pi for the
+PREEMPT_RT study, so the hardware tick uses D5 (CH6). The Mega shares ground with the
+analyser through the laptop's USB.
+
     python tools/la.py capture --out target/la/demo.vcd     # 2 s at 4 MHz via sigrok-cli
     python tools/la.py analyze target/la/demo.vcd           # prints JSON
 
 What it reports:
-- tick period and jitter, from D1 (software) and D0 (hardware) edge spacing
-- the Mega's real clock, scaling 16 MHz by the D0 period (the analyser's crystal is
+- tick period and jitter, from D1 (software) and D5 (hardware) edge spacing
+- the Mega's real clock, scaling 16 MHz by the D5 period (the analyser's crystal is
   ~100 ppm, far better than the Mega's resonator)
-- interrupt latency: from each D0 edge to the next D1 edge
+- interrupt latency: from each D5 edge to the next D1 edge
 - the task timeline: share of time and number of runs per task ID, from D2–D4
 """
 
@@ -32,13 +36,18 @@ import guard
 SIGROK = os.environ.get("SIGROK_CLI", r"C:\Program Files\sigrok\sigrok-cli\sigrok-cli.exe")
 NOMINAL_TICK_S = 1e-3
 F_CPU = 16_000_000
+HW = "D5"  # Timer1 OC1A (Mega D11); D0 belongs to the PREEMPT_RT study
+# The list must start at D0: with D0 left out, sigrok-cli 0.5.2's VCD output shifts
+# every channel by one bit ("D1" holds D0's data, and the last channel is lost).
+# Recording D0 only reads the Pi's pin; nothing is driven.
+CHANNELS = "D0,D1,D2,D3,D4,D5"
 
 
 def capture(out: Path, seconds: float, rate: str):
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         SIGROK, "--driver", "fx2lafw", "--config", f"samplerate={rate}",
-        "--channels", "D0,D1,D2,D3,D4", "--time", f"{int(seconds * 1000)}ms",
+        "--channels", CHANNELS, "--time", f"{int(seconds * 1000)}ms",
         "--output-format", "vcd", "--output-file", str(out),
     ]
     # The analyser sometimes isn't ready on the first try ("No devices found").
@@ -99,7 +108,7 @@ def spacing(times):
 
 def analyze(path: Path):
     edges = parse_vcd(path)
-    hw = transitions(edges.get("D0", []))
+    hw = transitions(edges.get(HW, []))
     sw = transitions(edges.get("D1", []))
     result = {"file": str(path), "hw_tick": spacing(hw), "sw_tick": spacing(sw)}
 

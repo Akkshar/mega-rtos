@@ -28,10 +28,10 @@ bench: yield round trip min 410 avg 452 max 1824 cycles over 1000 rounds (timer 
 
 
 def synthetic_vcd(path: Path):
-    """2 ms tick halves toggling D0 (hardware) with D1 (ISR) 6 us later, and the task ID
+    """2 ms tick halves toggling D5 (hardware) with D1 (ISR) 6 us later, and the task ID
     on D2–D4 alternating 0 (idle) for 900 us and 3 for 100 us each tick."""
     lines = ["$timescale 250 ns $end", "$scope module logic $end"]
-    lines += [f"$var wire 1 {sym} D{n} $end" for n, sym in enumerate("!\"#$%")]
+    lines += [f"$var wire 1 {sym} {name} $end" for name, sym in zip(["D5", "D1", "D2", "D3", "D4"], "!\"#$%")]
     lines += ["$upscope $end", "$enddefinitions $end", "#0 0! 0\" 0# 0$ 0%"]
     for k in range(1, 200):
         t = k * 4000  # 1 ms in 250 ns units
