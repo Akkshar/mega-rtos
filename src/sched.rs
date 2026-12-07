@@ -73,6 +73,18 @@ static mut CURRENT: usize = MAIN;
 static mut SLICE_LEFT: u8 = SLICE;
 static mut SWITCHES: u32 = 0;
 static mut IDLE_TICKS: u32 = 0;
+/// The sleeping tasks as a linked list sorted by deadline, soonest first (FreeRTOS keeps
+/// its delayed tasks the same way): SLEEPERS is the first, NEXT_SLEEPER[t] the one
+/// after t, NONE ends the list. `sleep_until` inserts in order, in the task's own time,
+/// so the tick only ever looks at the head.
+static mut SLEEPERS: usize = NONE;
+static mut NEXT_SLEEPER: [usize; TASKS] = [NONE; TASKS];
+const NONE: usize = usize::MAX;
+/// The head's deadline, or `FAR` ticks ahead when nobody sleeps. The tick compares the
+/// time with this one value and does nothing else unless it has come.
+static mut NEXT_WAKE: u32 = FAR;
+/// About 24.8 days of ticks: the furthest ahead a wrapping `u32` comparison can see.
+const FAR: u32 = i32::MAX as u32;
 
 /// Pushes r0, SREG (then clears I), r1–r31, RAMPZ and EIND, sets r1 = 0 as compiled
 /// code expects, and leaves the stack pointer in r25:r24 as the first argument.
@@ -184,13 +196,12 @@ extern "C" fn on_tick(sp: u16) -> u16 {
             IDLE_TICKS = IDLE_TICKS.wrapping_add(1);
         }
 
-        let now = tick::now();
+        // Most ticks wake nobody: one comparison instead of scanning every task.
         let mut switch = false;
-        for t in 0..TASKS {
-            if STATE[t] == State::Sleeping && now.wrapping_sub(WAKE_AT[t]) as i32 >= 0 {
-                STATE[t] = State::Ready;
-                switch |= PRIO[t] > PRIO[CURRENT];
-            }
+        if tick::reached(NEXT_WAKE) {
+            // SAFETY: CURRENT isn't MAIN (checked above), so it is a task id from `pick`.
+            core::hint::assert_unchecked(CURRENT < TASKS);
+            switch = wake_sleepers(PRIO[CURRENT]);
         }
         SLICE_LEFT = SLICE_LEFT.saturating_sub(1);
         // At the end of a slice, `next_task` hands over to an equal-priority task if
@@ -200,6 +211,39 @@ extern "C" fn on_tick(sp: u16) -> u16 {
         }
     }
     sp // same task carries on: restore exactly what we saved
+}
+
+/// Pops every task whose deadline has come off the front of SLEEPERS and makes it
+/// Ready, then points NEXT_WAKE at the new head. True if a woken task outranks
+/// `prio`, the running task's.
+///
+/// Out of line so that the ticks that wake nobody (most of them) don't pay for the
+/// registers this needs: inlined, the old scan over every task made each tick save
+/// and restore up to 16 of them (M6).
+#[inline(never)]
+unsafe fn wake_sleepers(prio: u8) -> bool {
+    unsafe {
+        let now = tick::now();
+        let mut outranked = false;
+        while SLEEPERS != NONE {
+            let t = SLEEPERS;
+            // SAFETY: only task ids are ever linked into the list.
+            core::hint::assert_unchecked(t < TASKS);
+            if (now.wrapping_sub(WAKE_AT[t]) as i32) < 0 {
+                break; // sorted: everyone after this one is due later still
+            }
+            SLEEPERS = NEXT_SLEEPER[t];
+            STATE[t] = State::Ready;
+            outranked |= PRIO[t] > prio;
+        }
+        NEXT_WAKE = if SLEEPERS == NONE {
+            now.wrapping_add(FAR)
+        } else {
+            core::hint::assert_unchecked(SLEEPERS < TASKS);
+            WAKE_AT[SLEEPERS]
+        };
+        outranked
+    }
 }
 
 /// Stores the outgoing SP, picks the next task and returns its SP. Called with
@@ -305,8 +349,39 @@ pub fn sleep_until(deadline: u32) {
         }
         WAKE_AT[CURRENT] = deadline;
         STATE[CURRENT] = State::Sleeping;
+        insert_sleeper(CURRENT, deadline);
         yield_now(); // resumes here, still inside the critical section, once woken
     });
+}
+
+/// Links task `id` into SLEEPERS in deadline order, after any task with the same
+/// deadline. Interrupts are off.
+///
+/// Every pending deadline lies less than FAR ticks ahead, so the signed difference of
+/// two of them says which comes first, even across the u32 wrap; no need to read the
+/// time. (Comparing "ticks from now" instead cost the producer 16 µs more per sleep.)
+unsafe fn insert_sleeper(id: usize, deadline: u32) {
+    unsafe {
+        let mut prev = NONE;
+        let mut next = SLEEPERS;
+        while next != NONE {
+            // SAFETY: only task ids are ever linked into the list.
+            core::hint::assert_unchecked(next < TASKS);
+            if (WAKE_AT[next].wrapping_sub(deadline) as i32) > 0 {
+                break;
+            }
+            prev = next;
+            next = NEXT_SLEEPER[next];
+        }
+        NEXT_SLEEPER[id] = next;
+        if prev == NONE {
+            SLEEPERS = id;
+            NEXT_WAKE = deadline; // the new head
+        } else {
+            core::hint::assert_unchecked(prev < TASKS);
+            NEXT_SLEEPER[prev] = id;
+        }
+    }
 }
 
 /// The idle task: runs only when nothing else is Ready, and halts the CPU until the
