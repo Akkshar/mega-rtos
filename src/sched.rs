@@ -113,10 +113,12 @@ macro_rules! restore_context {
 }
 
 /// Prepares task `id` (on stack `STACKS[id]`) so the first switch to it "returns"
-/// into `entry`. Higher `prio` wins. Every id below `TASKS` must be spawned.
+/// into `entry`. Higher `prio` wins. Every id below `TASKS` must be spawned, and only
+/// the idle task may have priority 0 (`pick` relies on that).
 ///
 /// SAFETY: must run before interrupts are enabled, once per id.
 pub unsafe fn spawn(id: usize, prio: u8, entry: extern "C" fn() -> !) {
+    assert!((id == IDLE) == (prio == 0), "idle, and only idle, has priority 0");
     unsafe {
         let base = (&raw mut STACKS[id]) as *mut u8;
         // Painting the stack lets `stack_used` find the high-water mark later.
@@ -204,10 +206,15 @@ extern "C" fn next_task(sp: u16) -> u16 {
     #[cfg(feature = "bench-detail")]
     let t0 = detail::now();
     unsafe {
+        // SAFETY: CURRENT only ever holds MAIN or a task id from `pick`, and `pick`
+        // returns IDLE or an index from a `..TASKS` range. The compiler can't see
+        // either across calls and statics, so these hints remove two bounds checks.
+        core::hint::assert_unchecked(CURRENT <= MAIN);
         SAVED_SP[CURRENT] = sp;
         #[cfg(feature = "bench-detail")]
         let p0 = detail::now();
         let next = pick();
+        core::hint::assert_unchecked(next < TASKS);
         #[cfg(feature = "bench-detail")]
         detail::record(&raw mut detail::PICK, p0);
         if next != CURRENT {
@@ -218,7 +225,8 @@ extern "C" fn next_task(sp: u16) -> u16 {
         SLICE_LEFT = SLICE;
         #[cfg(feature = "bench-detail")]
         detail::record(&raw mut detail::NEXT_TASK, t0);
-        SAVED_SP[CURRENT]
+        // `next`, not CURRENT: a `static mut` is re-read from RAM after every store.
+        SAVED_SP[next]
     }
 }
 
@@ -254,29 +262,33 @@ pub mod detail {
 /// The highest-priority Ready task. Equal priorities are scanned starting just after
 /// the current task, so they rotate; the current task itself comes last.
 ///
-/// The index wraps by hand. The AVR has no divide instruction, and the first version's
-/// `(first + i) % TASKS` became a call to the 32-bit software multiply `__mulsi3` on
-/// every pass: 416 of the 502 cycles `next_task` took with 3 tasks (M6).
+/// Idle is always Ready and is the only task at priority 0 (`spawn` checks), so it is
+/// the starting answer and any Ready task with a higher priority replaces it. Only a
+/// strictly higher one replaces the best so far, so among equals the first in scan
+/// order wins.
+///
+/// M6 history: the first version wrapped a single index with `(first + i) % TASKS`. The
+/// AVR has no divide instruction, and that became a call to the 32-bit software
+/// multiply `__mulsi3` on every pass: 416 of the 502 cycles `next_task` took. Two plain
+/// range loops avoid the wrap entirely, and because `t` comes from `a..TASKS`, the
+/// compiler can see it is in bounds and drops the per-access bounds checks too.
 unsafe fn pick() -> usize {
     unsafe {
         // MAIN is TASKS, so "MAIN or the last task" both start the scan at 0.
-        let mut t = if CURRENT + 1 >= TASKS { 0 } else { CURRENT + 1 };
+        let start = if CURRENT + 1 >= TASKS { 0 } else { CURRENT + 1 };
         let mut best = IDLE;
         let mut best_prio = 0;
-        let mut found = false;
-        for _ in 0..TASKS {
-            if STATE[t] == State::Ready {
-                let prio = PRIO[t];
-                if !found || prio > best_prio {
-                    best = t;
-                    best_prio = prio;
-                    found = true;
-                }
+        let mut consider = |t: usize| {
+            if STATE[t] == State::Ready && PRIO[t] > best_prio {
+                best = t;
+                best_prio = PRIO[t];
             }
-            t += 1;
-            if t == TASKS {
-                t = 0;
-            }
+        };
+        for t in start..TASKS {
+            consider(t);
+        }
+        for t in 0..start {
+            consider(t);
         }
         best
     }
