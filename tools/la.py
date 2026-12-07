@@ -7,6 +7,7 @@ Wiring (analyser channel → Mega pin):
     D2 → D23   task ID bit 0
     D3 → D24   task ID bit 1
     D4 → D25   task ID bit 2
+    D6 → D26   high while the CPU is awake (set in the tick ISR, cleared before `sleep`)
 
 D0 (silkscreen CH1) and the analyser's GND lead stay on the Raspberry Pi for the
 PREEMPT_RT study, so the hardware tick uses D5 (CH6). The Mega shares ground with the
@@ -22,6 +23,7 @@ What it reports:
   ~100 ppm, far better than the Mega's resonator)
 - interrupt latency: from each D5 edge to the next D1 edge
 - the task timeline: share of time and number of runs per task ID, from D2–D4
+- how much of the time the CPU is awake (D6 high) and how often it wakes up
 - with --preempt (firmware built with `--features bench-preempt`, where D4 is driven
   by the running task itself and the ID uses only D2–D3): for every tick that switches
   tasks, the delay from the D5 edge to the ID change (the scheduler has chosen) and to
@@ -45,7 +47,8 @@ HW = "D5"  # Timer1 OC1A (Mega D11); D0 belongs to the PREEMPT_RT study
 # The list must start at D0: with D0 left out, sigrok-cli 0.5.2's VCD output shifts
 # every channel by one bit ("D1" holds D0's data, and the last channel is lost).
 # Recording D0 only reads the Pi's pin; nothing is driven.
-CHANNELS = "D0,D1,D2,D3,D4,D5"
+CHANNELS = "D0,D1,D2,D3,D4,D5,D6"
+AWAKE = "D6"  # Mega D26
 
 
 def capture(out: Path, seconds: float, rate: str):
@@ -143,6 +146,22 @@ def analyze(path: Path, preempt=False):
         period = result["hw_tick"]["mean_us"] * 1e-6
         result["mega_clock_hz"] = round(F_CPU * NOMINAL_TICK_S / period)
         result["mega_clock_error_pct"] = round((NOMINAL_TICK_S / period - 1) * 100, 3)
+
+    # CPU awake time: D6 is high from the tick ISR's first instruction until idle sleeps.
+    awake = edges.get(AWAKE, [])
+    if len(awake) > 1 and transitions(awake):
+        end = max(series[-1][0] for series in edges.values())
+        high, wakeups = 0.0, 0
+        for (t, v), (t_next, _) in zip(awake, awake[1:] + [(end, None)]):
+            if v:
+                high += t_next - t
+        for (t, v), (_, prev) in zip(awake[1:], awake):
+            wakeups += v == 1 and prev == 0
+        total = end - awake[0][0]
+        result["awake_pct"] = round(high / total * 100, 3)
+        result["wakeups_per_s"] = round(wakeups / total, 1)
+    if hw:
+        result["tick_interrupts_per_s"] = round(len(hw) / (hw[-1] - hw[0]) if len(hw) > 1 else 0, 1)
 
     # Interrupt latency: each hardware edge to the first software edge after it.
     latency = delays(hw, sw)

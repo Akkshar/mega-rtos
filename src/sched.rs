@@ -159,10 +159,12 @@ pub extern "C" fn yield_now() {
 
 /// Timer1 compare match A (vector 17). It replaces the weak default from the C
 /// runtime. The CPU has pushed the interrupted PC and cleared I before getting here.
+/// The first instruction raises the awake pin (D26 = PA4, see probe.rs): the tick is
+/// the only interrupt enabled, so it is what ends every idle sleep.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn __vector_17() {
-    naked_asm!("call {p}", "reti", p = sym preempt);
+    naked_asm!("sbi 0x02, 4", "call {p}", "reti", p = sym preempt);
 }
 
 #[unsafe(naked)]
@@ -314,8 +316,11 @@ pub extern "C" fn idle() -> ! {
     // UART running, so the tick still wakes us.
     unsafe { CPU::steal() }.smcr().write(|w| w.sm().idle().se().set_bit());
     loop {
-        // SAFETY: interrupts are on (tasks start with I set), so a wake-up will come.
-        unsafe { asm!("sleep") };
+        // Lower the awake pin (D26), then sleep. The AVR always executes the instruction
+        // after `sei` before it takes an interrupt, so a tick can't land between `cbi`
+        // and `sleep` and leave the pin low while the CPU is awake.
+        // SAFETY: interrupts are on again before `sleep`, so a wake-up will come.
+        unsafe { asm!("cli", "cbi 0x02, 4", "sei", "sleep") };
     }
 }
 

@@ -3,7 +3,7 @@
 //! | id | task     | prio | does                                                   |
 //! |----|----------|------|--------------------------------------------------------|
 //! | 0  | idle     | 0    | sleeps the CPU when nothing else is Ready              |
-//! | 1  | report   | 1    | once a second: CPU load, switches, stack use           |
+//! | 1  | report   | 1    | once a second: CPU load, switches, interrupts, stacks  |
 //! | 2  | blink    | 2    | toggles the LED every 250 ms                           |
 //! | 3  | consumer | 2    | waits on SIGNAL, measures how long the wake-up took    |
 //! | 4  | producer | 3    | every 100 ms: timestamps and gives SIGNAL              |
@@ -91,21 +91,24 @@ extern "C" fn report() -> ! {
     let mut deadline = tick::now();
     let mut last_switches = sched::switches();
     let mut last_idle = sched::idle_ticks();
+    let mut last_irqs = tick::interrupts();
     loop {
         deadline = deadline.wrapping_add(1000);
         sched::sleep_until(deadline);
         let switches = sched::switches();
         let idle = sched::idle_ticks();
+        let irqs = tick::interrupts();
         // Ticks per second = 1000, so idle ticks are idle per mille.
         let busy = 1000u32.saturating_sub(idle.wrapping_sub(last_idle));
         with_serial(|s| {
             ufmt::uwriteln!(
                 s,
-                "t={} ms  busy {}.{}%  switches/s={}  stack: idle {} report {} blink {} consumer {} producer {} B",
+                "t={} ms  busy {}.{}%  switches/s={}  irq/s={}  stack: idle {} report {} blink {} consumer {} producer {} B",
                 tick::now(),
                 busy / 10,
                 busy % 10,
                 switches.wrapping_sub(last_switches),
+                irqs.wrapping_sub(last_irqs),
                 sched::stack_used(0),
                 sched::stack_used(1),
                 sched::stack_used(2),
@@ -116,5 +119,6 @@ extern "C" fn report() -> ! {
         });
         last_switches = switches;
         last_idle = idle;
+        last_irqs = irqs;
     }
 }

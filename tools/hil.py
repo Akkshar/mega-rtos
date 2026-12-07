@@ -25,8 +25,8 @@ STACK_SIZE = 256
 STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
 
 REPORT = re.compile(
-    r"t=(\d+) ms\s+busy (\d+)\.(\d)%\s+switches/s=(\d+)\s+stack: idle (\d+) report (\d+) "
-    r"blink (\d+) consumer (\d+) producer (\d+) B"
+    r"t=(\d+) ms\s+busy (\d+)\.(\d)%\s+switches/s=(\d+)\s+irq/s=(\d+)\s+stack: idle (\d+) "
+    r"report (\d+) blink (\d+) consumer (\d+) producer (\d+) B"
 )
 EVENT = re.compile(r"event (\d+): woke (\d+) us after give \(worst (\d+) us\)")
 BENCH = re.compile(r"bench: yield round trip min (\d+) avg (\d+) max (\d+) cycles")
@@ -88,9 +88,10 @@ def check_demo(lines, max_latency_us, max_busy):
         "events": int(events[-1].group(1)) if events else 0,
         "busy_pct_max": max((int(m[2]) + int(m[3]) / 10 for m in steady), default=None),
         "switches_per_s": [int(m[4]) for m in steady],
+        "irq_per_s": [int(m[5]) for m in steady],
         "stack_used": dict(zip(
             ["idle", "report", "blink", "consumer", "producer"],
-            [max(int(m[i]) for m in reports) for i in range(5, 10)] if reports else [None] * 5,
+            [max(int(m[i]) for m in reports) for i in range(6, 11)] if reports else [None] * 5,
         )),
         "wake_latency_us_last": int(events[-1].group(2)) if events else None,
         "wake_latency_us_worst": int(events[-1].group(3)) if events else None,

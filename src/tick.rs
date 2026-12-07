@@ -29,6 +29,9 @@ const OCR1A: u16 = (F_CPU / PRESCALER / HZ - 1) as u16; // 249
 /// half a new one. The `Mutex` only hands out the cell inside `interrupt::free`,
 /// i.e. with interrupts off, so a torn read can't compile.
 static TICKS: Mutex<Cell<u32>> = Mutex::new(Cell::new(0));
+/// Tick interrupts so far (wraps). Only `report` reads it, as a per-second difference,
+/// so 16 bits are enough and cheaper to count than 32.
+static INTERRUPTS: Mutex<Cell<u16>> = Mutex::new(Cell::new(0));
 
 pub fn init(tc1: TC1) {
     // OC1A is PB5 (D11). The pin needs to be an output for the timer to drive it.
@@ -52,7 +55,14 @@ pub fn advance() {
     interrupt::free(|cs| {
         let ticks = TICKS.borrow(cs);
         ticks.set(ticks.get().wrapping_add(1));
+        let irqs = INTERRUPTS.borrow(cs);
+        irqs.set(irqs.get().wrapping_add(1));
     });
+}
+
+/// Tick interrupts so far, wrapping at 65 536.
+pub fn interrupts() -> u16 {
+    interrupt::free(|cs| INTERRUPTS.borrow(cs).get())
 }
 
 /// Milliseconds since `init` (one tick = 1 ms). Wraps after ~49.7 days.

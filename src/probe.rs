@@ -2,6 +2,8 @@
 //!
 //!   D22 (PA0)        toggles on every tick: each edge is one tick
 //!   D23–D25 (PA1–3)  the running task's ID in binary, updated on every switch
+//!   D26 (PA4)        high while the CPU is awake: the tick ISR raises it first thing,
+//!                    the idle task lowers it right before `sleep` (both in sched.rs)
 //!
 //! In the `bench-preempt` build D25 belongs to the two benchmark tasks instead: each
 //! one drives it from its own loop (`mark`), so a D25 edge shows the moment the next
@@ -13,9 +15,11 @@
 use arduino_hal::pac::PORTA;
 
 pub fn init(porta: PORTA) {
-    porta
-        .ddra()
-        .modify(|_, w| w.pa0().set_bit().pa1().set_bit().pa2().set_bit().pa3().set_bit());
+    porta.ddra().modify(|_, w| {
+        w.pa0().set_bit().pa1().set_bit().pa2().set_bit().pa3().set_bit().pa4().set_bit()
+    });
+    // Awake from reset.
+    porta.porta().modify(|_, w| w.pa4().set_bit());
 }
 
 pub fn toggle_tick() {

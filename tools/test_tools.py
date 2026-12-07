@@ -13,11 +13,11 @@ import la
 
 DEMO_LOG = """\
 mega-rtos M5 demo: 5 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-t=1000 ms  busy 4.1%  switches/s=61  stack: idle 40 report 120 blink 60 consumer 90 producer 70 B
+t=1000 ms  busy 4.1%  switches/s=61  irq/s=1000  stack: idle 40 report 120 blink 60 consumer 90 producer 70 B
   event 10: woke 36 us after give (worst 52 us)
-t=2000 ms  busy 2.3%  switches/s=58  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
+t=2000 ms  busy 2.3%  switches/s=58  irq/s=1000  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
   event 20: woke 40 us after give (worst 52 us)
-t=3000 ms  busy 2.4%  switches/s=58  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
+t=3000 ms  busy 2.4%  switches/s=58  irq/s=1000  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
 """
 
 BENCH_LOG = """\
@@ -69,6 +69,7 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["busy_pct_max"], 2.4)  # the start-up second is skipped
         self.assertEqual(metrics["stack_used"]["report"], 121)
         self.assertEqual(metrics["wake_latency_us_worst"], 52)
+        self.assertEqual(metrics["irq_per_s"], [1000, 1000])
         self.assertTrue(all(checks.values()), checks)
 
     def test_demo_fails_on_deep_stack(self):
