@@ -4,6 +4,9 @@ name: build
 on:
   push:
   pull_request:
+  # Manual runs (Actions → build → Run workflow): a run that GitHub fails to start
+  # ("startup_failure") can't be re-run, so this is the way to build that commit again.
+  workflow_dispatch:
 
 jobs:
   firmware:
