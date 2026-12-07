@@ -14,6 +14,7 @@ analyser through the laptop's USB.
 
     python tools/la.py capture --out target/la/demo.vcd     # 2 s at 4 MHz via sigrok-cli
     python tools/la.py analyze target/la/demo.vcd           # prints JSON
+    python tools/la.py analyze --preempt target/la/preempt.vcd   # the bench-preempt build
 
 What it reports:
 - tick period and jitter, from D1 (software) and D5 (hardware) edge spacing
@@ -21,6 +22,10 @@ What it reports:
   ~100 ppm, far better than the Mega's resonator)
 - interrupt latency: from each D5 edge to the next D1 edge
 - the task timeline: share of time and number of runs per task ID, from D2–D4
+- with --preempt (firmware built with `--features bench-preempt`, where D4 is driven
+  by the running task itself and the ID uses only D2–D3): for every tick that switches
+  tasks, the delay from the D5 edge to the ID change (the scheduler has chosen) and to
+  the D4 edge (the next task's code is running)
 """
 
 import argparse
@@ -106,7 +111,29 @@ def spacing(times):
     }
 
 
-def analyze(path: Path):
+def delays(starts, ends, window=NOMINAL_TICK_S / 2):
+    """For each start time, the delay to the first end time at or after it, if that
+    comes within `window` (later ones belong to another tick)."""
+    out = []
+    j = 0
+    for t in starts:
+        while j < len(ends) and ends[j] < t:
+            j += 1
+        if j < len(ends) and ends[j] - t < window:
+            out.append(ends[j] - t)
+    return out
+
+
+def summary_us(values):
+    return {
+        "count": len(values),
+        "min": round(min(values) * 1e6, 3),
+        "median": round(statistics.median(values) * 1e6, 3),
+        "max": round(max(values) * 1e6, 3),
+    }
+
+
+def analyze(path: Path, preempt=False):
     edges = parse_vcd(path)
     hw = transitions(edges.get(HW, []))
     sw = transitions(edges.get("D1", []))
@@ -118,34 +145,36 @@ def analyze(path: Path):
         result["mega_clock_error_pct"] = round((NOMINAL_TICK_S / period - 1) * 100, 3)
 
     # Interrupt latency: each hardware edge to the first software edge after it.
-    latency = []
-    j = 0
-    for t in hw:
-        while j < len(sw) and sw[j] < t:
-            j += 1
-        if j < len(sw) and sw[j] - t < NOMINAL_TICK_S / 2:
-            latency.append(sw[j] - t)
+    latency = delays(hw, sw)
     if latency:
-        result["isr_latency_us"] = {
-            "count": len(latency),
-            "min": round(min(latency) * 1e6, 3),
-            "median": round(statistics.median(latency) * 1e6, 3),
-            "max": round(max(latency) * 1e6, 3),
-        }
+        result["isr_latency_us"] = summary_us(latency)
 
-    # Task timeline from the three ID bits, sampled at every change of any of them.
-    bits = [edges.get(f"D{n}", []) for n in (2, 3, 4)]
+    if preempt:
+        # Only ticks that end a slice switch tasks; the others have no ID or D4 edge
+        # within half a tick, so `delays` skips them.
+        id_change = sorted(set(transitions(edges.get("D2", [])) + transitions(edges.get("D3", []))))
+        running = transitions(edges.get("D4", []))
+        chosen = delays(hw, id_change)
+        resumed = delays(hw, running)
+        if resumed:
+            result["preempt_us"] = {
+                "tick_to_id_change": summary_us(chosen) if chosen else None,
+                "tick_to_task_running": summary_us(resumed),
+            }
+
+    # Task timeline from the ID bits, sampled at every change of any of them.
+    bits = [edges.get(f"D{n}", []) for n in ((2, 3) if preempt else (2, 3, 4))]
     if all(bits):
         changes = sorted({t for series in bits for t, _ in series})
-        state = [0, 0, 0]
-        idx = [0, 0, 0]
+        state = [0] * len(bits)
+        idx = [0] * len(bits)
         timeline = []
         for t in changes:
-            for b in range(3):
+            for b in range(len(bits)):
                 while idx[b] < len(bits[b]) and bits[b][idx[b]][0] <= t:
                     state[b] = bits[b][idx[b]][1]
                     idx[b] += 1
-            task = state[0] | state[1] << 1 | state[2] << 2
+            task = sum(v << b for b, v in enumerate(state))
             if not timeline or timeline[-1][1] != task:
                 timeline.append((t, task))
         end = max(series[-1][0] for series in bits)
@@ -172,6 +201,7 @@ def main():
     c.add_argument("--force", action="store_true", help="skip the PREEMPT_RT busy check")
     a = sub.add_parser("analyze")
     a.add_argument("vcd", type=Path)
+    a.add_argument("--preempt", action="store_true", help="capture of the bench-preempt build")
     args = ap.parse_args()
 
     if args.cmd == "capture":
@@ -179,7 +209,7 @@ def main():
         capture(args.out, args.seconds, args.rate)
         print(f"captured {args.out}")
     else:
-        print(json.dumps(analyze(args.vcd), indent=2))
+        print(json.dumps(analyze(args.vcd, args.preempt), indent=2))
 
 
 if __name__ == "__main__":

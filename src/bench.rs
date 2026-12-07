@@ -10,6 +10,13 @@
 //! A tick interrupt lands in roughly one round in twenty and inflates it, so `min` is
 //! the clean number and `max` shows the tick's cost on top. The output format is
 //! parsed by `tools/hil.py`; keep them in sync.
+//!
+//! `--features bench-preempt` measures the other way into a switch, the tick. `spin_a`
+//! and `spin_b` share priority 1 and never yield, so only the end of a 5 ms slice can
+//! switch them. Each drives D25 from its loop (`probe::mark`), so on the analyser a
+//! preemptive switch runs from the D11 edge (Timer1's compare match, in hardware) to
+//! the next D25 edge (the other task's code running): `tools/la.py analyze --preempt`.
+//! Idle plus two tasks, as in the cooperative benchmark, so `pick` does the same work.
 
 use crate::sched;
 use crate::uart::Uart0;
@@ -29,8 +36,16 @@ pub unsafe fn spawn(serial: Uart0, tc3: TC3) {
     unsafe {
         SERIAL = Some(serial);
         sched::spawn(sched::IDLE, 0, sched::idle);
-        sched::spawn(1, 1, pinger);
-        sched::spawn(2, 1, ponger);
+        #[cfg(not(feature = "bench-preempt"))]
+        {
+            sched::spawn(1, 1, pinger);
+            sched::spawn(2, 1, ponger);
+        }
+        #[cfg(feature = "bench-preempt")]
+        {
+            sched::spawn(1, 1, spin_a);
+            sched::spawn(2, 1, spin_b);
+        }
     }
 }
 
@@ -86,5 +101,21 @@ extern "C" fn pinger() -> ! {
 extern "C" fn ponger() -> ! {
     loop {
         sched::yield_now();
+    }
+}
+
+/// Never yields. The loop is `sbi` + `rjmp`, 4 cycles, so D25 goes high at most 4
+/// cycles after this task resumes.
+#[cfg(feature = "bench-preempt")]
+extern "C" fn spin_a() -> ! {
+    loop {
+        crate::probe::mark(true);
+    }
+}
+
+#[cfg(feature = "bench-preempt")]
+extern "C" fn spin_b() -> ! {
+    loop {
+        crate::probe::mark(false);
     }
 }

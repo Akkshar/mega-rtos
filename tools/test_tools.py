@@ -43,6 +43,25 @@ def synthetic_vcd(path: Path):
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+def synthetic_preempt_vcd(path: Path):
+    """bench-preempt: D5 toggles every 1 ms, D1 (ISR) 10 us later. Every 5th tick
+    switches: the ID on D2–D3 goes 1 -> 2 or back 20 us after the D5 edge, and D4 (set
+    by the running task) flips 28 us after it."""
+    lines = ["$timescale 250 ns $end", "$scope module logic $end"]
+    lines += [f"$var wire 1 {sym} {name} $end" for name, sym in zip(["D5", "D1", "D2", "D3", "D4"], "!\"#$%")]
+    lines += ["$upscope $end", "$enddefinitions $end", "#0 0! 0\" 1# 0$ 1%"]
+    task = 1
+    for k in range(1, 101):
+        t = k * 4000
+        lines.append(f"#{t} {k % 2}!")
+        lines.append(f"#{t + 40} {k % 2}\"")  # +10 us
+        if k % 5 == 0:
+            task = 3 - task
+            lines.append(f"#{t + 80} {task & 1}# {task >> 1}$")  # +20 us
+            lines.append(f"#{t + 112} {1 if task == 1 else 0}%")  # +28 us
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
 class TestHilParsers(unittest.TestCase):
     def test_demo(self):
         metrics, checks = hil.check_demo(DEMO_LOG.splitlines(), max_latency_us=1000, max_busy=20)
@@ -63,6 +82,12 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["per_switch_us_min"], 12.81)
         self.assertTrue(all(checks.values()), checks)
 
+    def test_preempt(self):
+        _, checks = hil.check_preempt(["mega-rtos bench-preempt: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)"])
+        self.assertTrue(checks["banner"])
+        _, checks = hil.check_preempt(BENCH_LOG.splitlines())
+        self.assertFalse(checks["banner"])
+
 
 class TestVcdAnalysis(unittest.TestCase):
     def test_synthetic(self):
@@ -76,6 +101,20 @@ class TestVcdAnalysis(unittest.TestCase):
         self.assertAlmostEqual(r["isr_latency_us"]["median"], 6.0, places=3)
         self.assertAlmostEqual(r["tasks"]["3"]["time_pct"], 10.0, delta=0.2)
         self.assertEqual(r["tasks"]["3"]["runs"], 199)
+        self.assertNotIn("preempt_us", r)
+
+    def test_preempt(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "p.vcd"
+            synthetic_preempt_vcd(path)
+            r = la.analyze(path, preempt=True)
+        p = r["preempt_us"]
+        self.assertEqual(p["tick_to_task_running"]["count"], 20)
+        self.assertAlmostEqual(p["tick_to_task_running"]["median"], 28.0, places=3)
+        self.assertAlmostEqual(p["tick_to_id_change"]["median"], 20.0, places=3)
+        self.assertAlmostEqual(r["isr_latency_us"]["median"], 10.0, places=3)
+        # The timeline ignores D4 and sees only tasks 1 and 2 taking turns.
+        self.assertEqual(sorted(r["tasks"]), ["1", "2"])
 
 
 class TestGuard(unittest.TestCase):

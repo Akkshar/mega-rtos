@@ -1,4 +1,4 @@
-# Runs on GitHub's machines: builds both firmware images and runs the offline tool tests.
+# Runs on GitHub's machines: builds every firmware image and runs the offline tool tests.
 name: build
 
 on:
@@ -17,13 +17,15 @@ jobs:
       - name: Rust nightly + rust-src (pinned in rust-toolchain.toml)
         run: rustup toolchain install
 
-      - name: Build the demo and the benchmark
+      - name: Build the demo and the benchmarks
         run: |
           mkdir -p target/fw
           cargo build --release
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
           cargo build --release --features bench-detail
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench-detail.elf
+          cargo build --release --features bench-preempt
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-preempt.elf
           cargo build --release --features bench
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
           avr-size target/fw/*.elf

@@ -2,6 +2,7 @@
 
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-demo.elf --mode demo
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
+    uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt
 
 Prints a JSON summary of the parsed metrics and exits 0 if every check passes,
 1 if one fails, 2 if flashing or the serial port failed, 3 if guard.py refused.
@@ -125,12 +126,18 @@ def check_bench(lines, max_round_trip):
     return metrics, checks
 
 
+def check_preempt(lines):
+    """The bench-preempt build prints only its banner: its tasks spin without yielding,
+    and the switch timing comes from the logic analyser (la.py analyze --preempt)."""
+    return {}, {"banner": any("mega-rtos bench-preempt" in l for l in lines)}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default=os.environ.get("MEGA_PORT", "COM3"))
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
-    ap.add_argument("--mode", choices=["demo", "bench"], required=True)
+    ap.add_argument("--mode", choices=["demo", "bench", "preempt"], required=True)
     ap.add_argument("--seconds", type=float, default=6)
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--max-latency-us", type=int, default=1000)
@@ -149,8 +156,10 @@ def main():
 
     if args.mode == "demo":
         metrics, checks = check_demo(lines, args.max_latency_us, args.max_busy)
-    else:
+    elif args.mode == "bench":
         metrics, checks = check_bench(lines, args.max_round_trip)
+    else:
+        metrics, checks = check_preempt(lines)
 
     print(json.dumps({"mode": args.mode, "metrics": metrics, "checks": checks}, indent=2))
     failed = [name for name, ok in checks.items() if not ok]

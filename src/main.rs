@@ -1,12 +1,13 @@
 //! mega-rtos: a small preemptive RTOS for the Arduino Mega 2560, written from scratch.
 //!
 //! `main` sets up the hardware, hands it to either the M5 demo (`demo.rs`) or, with
-//! `--features bench`, the context-switch benchmark (`bench.rs`), and starts the
-//! scheduler (`sched.rs`). Debug pins for the logic analyser:
+//! `--features bench` or `bench-preempt`, a context-switch benchmark (`bench.rs`), and
+//! starts the scheduler (`sched.rs`). Debug pins for the logic analyser:
 //!
 //!   D11 (OC1A)  toggled by Timer1 hardware at every tick
 //!   D22         toggled by the tick ISR in software
-//!   D23–D25     the running task's ID in binary
+//!   D23–D25     the running task's ID in binary (`bench-preempt`: D25 is set by
+//!               the running task itself)
 //!
 //! See README.md for the roadmap and the measurement tools.
 
@@ -30,7 +31,13 @@ use arduino_hal::prelude::*;
 use panic_halt as _;
 
 const BAUD: u32 = 57_600;
-const MODE: &str = if cfg!(feature = "bench") { "bench" } else { "M5 demo" };
+const MODE: &str = if cfg!(feature = "bench-preempt") {
+    "bench-preempt"
+} else if cfg!(feature = "bench") {
+    "bench"
+} else {
+    "M5 demo"
+};
 
 #[arduino_hal::entry]
 fn main() -> ! {
