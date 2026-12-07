@@ -31,6 +31,12 @@
 //! yield *inside* `interrupt::free`. The yield saves SREG with I clear, so when the task
 //! is switched back in it is still inside its critical section, and the tick can't
 //! slip in between "mark myself sleeping" and "switch away".
+//!
+//! Interrupt handlers can wake tasks too (`wake_from_isr`, used by the UART). If the
+//! woken task outranks the interrupted one, the handler calls `yield_now` itself: the
+//! frame goes on top of the handler's own registers on the interrupted task's stack, and
+//! when that task is resumed it finishes the handler, whose `reti` returns it to wherever
+//! it was interrupted. FreeRTOS's `portYIELD_FROM_ISR` works the same way on AVR.
 
 use crate::{probe, tick};
 use arduino_hal::pac::CPU;
@@ -39,11 +45,14 @@ use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::ptr::{addr_of, null};
 
-pub const STACK_SIZE: usize = 256;
+/// Each task's stack. Besides the task's own use, it has to hold whatever an interrupt
+/// pushes on top: the tick's full frame (~60 B with `next_task`), or a UART handler's
+/// registers plus a full frame when it switches tasks (~80 B).
+pub const STACK_SIZE: usize = 320;
 pub type Stack = [u8; STACK_SIZE];
 
-/// The demo runs five tasks; the `bench` build runs idle plus a ping-pong pair.
-pub const TASKS: usize = if cfg!(feature = "bench") { 3 } else { 5 };
+/// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair.
+pub const TASKS: usize = if cfg!(feature = "bench") { 3 } else { 6 };
 /// Task 0 must be `idle`, spawned at priority 0.
 pub const IDLE: usize = 0;
 /// Ticks a task may run before an equal-priority task gets a turn.
@@ -53,7 +62,7 @@ const FRAME: usize = 38;
 const PAINT: u8 = 0xA5;
 
 #[derive(Clone, Copy, PartialEq)]
-enum State {
+pub enum State {
     Ready,
     Sleeping,
     Blocked,
@@ -68,11 +77,12 @@ static mut BASE: [*const u8; TASKS] = [null(); TASKS];
 static mut PRIO: [u8; TASKS] = [0; TASKS];
 static mut STATE: [State; TASKS] = [State::Ready; TASKS];
 static mut WAKE_AT: [u32; TASKS] = [0; TASKS];
-static mut WAITING_ON: [*const Semaphore; TASKS] = [null(); TASKS];
+/// What each Blocked task waits for: any address works as a wait channel (a semaphore,
+/// a UART buffer), as with Unix's sleep/wakeup.
+static mut WAITING_ON: [*const (); TASKS] = [null(); TASKS];
 static mut CURRENT: usize = MAIN;
 static mut SLICE_LEFT: u8 = SLICE;
 static mut SWITCHES: u32 = 0;
-static mut IDLE_TICKS: u32 = 0;
 /// The sleeping tasks as a linked list sorted by deadline, soonest first (FreeRTOS keeps
 /// its delayed tasks the same way): SLEEPERS is the first, NEXT_SLEEPER[t] the one
 /// after t, NONE ends the list. `sleep_until` inserts in order, in the task's own time,
@@ -192,12 +202,6 @@ extern "C" fn on_tick(sp: u16) -> u16 {
         if CURRENT == MAIN {
             return sp; // `start` hasn't switched to the first task yet
         }
-        if CURRENT == IDLE {
-            // Only the idle task stretches the tick period (tickless idle), so only a
-            // tick that finds it running can end a stretch, and only those pay for it.
-            let period = tick::end_stretch();
-            IDLE_TICKS = IDLE_TICKS.wrapping_add(period as u32);
-        }
 
         // Most ticks wake nobody: one comparison instead of scanning every task.
         let mut switch = false;
@@ -260,6 +264,8 @@ extern "C" fn next_task(sp: u16) -> u16 {
         // either across calls and statics, so these hints remove two bounds checks.
         core::hint::assert_unchecked(CURRENT <= MAIN);
         SAVED_SP[CURRENT] = sp;
+        #[cfg(not(feature = "bench"))]
+        run_clock::charge();
         #[cfg(feature = "bench-detail")]
         let p0 = detail::now();
         let next = pick();
@@ -406,6 +412,10 @@ pub extern "C" fn idle() -> ! {
         // `asm!` blocks are compiler barriers, so the NEXT_WAKE read stays between them.
         unsafe {
             asm!("cli");
+            // Idle can run through many interrupts without a switch; charging it here
+            // keeps its gaps shorter than the run clock's wrap (see `run_clock`).
+            #[cfg(not(feature = "bench"))]
+            run_clock::charge();
             tick::stretch_until(NEXT_WAKE);
             asm!("cbi 0x02, 4", "sei", "sleep");
         }
@@ -427,12 +437,14 @@ impl Semaphore {
         Semaphore { count: UnsafeCell::new(count) }
     }
 
+    fn chan(&self) -> *const () {
+        self as *const Self as *const ()
+    }
+
     pub fn take(&self) {
         interrupt::free(|_| unsafe {
             while *self.count.get() == 0 {
-                STATE[CURRENT] = State::Blocked;
-                WAITING_ON[CURRENT] = self;
-                yield_now(); // resumes here once a `give` has woken us
+                block_on(self.chan()); // resumes here once a `give` has woken us
             }
             *self.count.get() -= 1;
         });
@@ -441,18 +453,61 @@ impl Semaphore {
     pub fn give(&self) {
         interrupt::free(|_| unsafe {
             *self.count.get() = (*self.count.get()).saturating_add(1);
-            let mut outranked = false;
-            for t in 0..TASKS {
-                if STATE[t] == State::Blocked && WAITING_ON[t] == self as *const _ {
-                    STATE[t] = State::Ready;
-                    WAITING_ON[t] = null();
-                    outranked |= PRIO[t] > PRIO[CURRENT];
-                }
-            }
-            if outranked {
+            // SAFETY: only tasks give, so CURRENT is a task id.
+            core::hint::assert_unchecked(CURRENT < TASKS);
+            if wake(self.chan(), PRIO[CURRENT]) {
                 yield_now();
             }
         });
+    }
+}
+
+/// Blocks the running task on wait channel `chan` until something calls `wake` for the
+/// same address. Interrupts must be off: the caller has just found that it has to wait,
+/// and nothing may wake it between that check and this call. It resumes still inside
+/// its critical section and should check its condition again.
+pub unsafe fn block_on(chan: *const ()) {
+    unsafe {
+        // SAFETY: only tasks block, so CURRENT is a task id.
+        core::hint::assert_unchecked(CURRENT < TASKS);
+        STATE[CURRENT] = State::Blocked;
+        WAITING_ON[CURRENT] = chan;
+        yield_now();
+    }
+}
+
+/// Makes every task blocked on `chan` Ready. True if one of them has a higher priority
+/// than `prio`. Interrupts must be off.
+unsafe fn wake(chan: *const (), prio: u8) -> bool {
+    unsafe {
+        let mut outranked = false;
+        for t in 0..TASKS {
+            if STATE[t] == State::Blocked && WAITING_ON[t] == chan {
+                STATE[t] = State::Ready;
+                WAITING_ON[t] = null();
+                outranked |= PRIO[t] > prio;
+            }
+        }
+        outranked
+    }
+}
+
+/// For interrupt handlers (interrupts are off): wakes the tasks blocked on `chan`, and
+/// if one outranks the interrupted task, switches to it right away (see the top of this
+/// file for how a switch from inside a handler works).
+pub unsafe fn wake_from_isr(chan: *const ()) {
+    unsafe {
+        if CURRENT == MAIN {
+            wake(chan, u8::MAX); // before `start`, which will pick the best task anyway
+            return;
+        }
+        core::hint::assert_unchecked(CURRENT < TASKS);
+        if wake(chan, PRIO[CURRENT]) {
+            // The CPU may have been idle in a stretched tick period. The woken task needs
+            // the right time and its 1 ms ticks, so end the stretch at the next ms.
+            tick::cut_stretch();
+            yield_now();
+        }
     }
 }
 
@@ -462,9 +517,66 @@ pub fn switches() -> u32 {
     interrupt::free(|_| unsafe { SWITCHES })
 }
 
-/// Ticks during which the idle task was running, i.e. the CPU had nothing to do.
-pub fn idle_ticks() -> u32 {
-    interrupt::free(|_| unsafe { IDLE_TICKS })
+/// Task `id`'s priority and state, for `top`.
+pub fn task_info(id: usize) -> (u8, State) {
+    interrupt::free(|_| unsafe { (PRIO[id], STATE[id]) })
+}
+
+/// The task running now.
+pub fn current() -> usize {
+    interrupt::free(|_| unsafe { CURRENT })
+}
+
+/// Per-task CPU time, FreeRTOS's "run-time stats": Timer3 runs at F_CPU/64, the same 4 µs
+/// counts as Timer1, and every switch charges the outgoing task for the counts since the
+/// last charge. Interrupt handlers count towards whichever task they interrupted.
+///
+/// The counter is 16 bits, so it wraps every 65 536 counts (262 ms); each task has to be
+/// charged more often than that. A running task is charged at least once per slice (its
+/// last tick calls `next_task`), and idle, which can sleep through stretched tick periods,
+/// before every sleep: no stretch is longer than 255 · 250 counts. Not in the benchmarks,
+/// which keep Timer3 as a cycle counter and measure the bare switch.
+#[cfg(not(feature = "bench"))]
+mod run_clock {
+    use super::{CURRENT, TASKS};
+    use arduino_hal::pac::TC3;
+
+    /// Counts charged to each task, plus a slot for the boot context (MAIN).
+    pub static mut RUN: [u32; TASKS + 1] = [0; TASKS + 1];
+    /// Timer3's count when the running task was last charged.
+    static mut SINCE: u16 = 0;
+
+    pub fn start(tc3: TC3) {
+        tc3.tccr3a().write(|w| unsafe { w.bits(0) }); // normal mode: count up, wrap at 65535
+        tc3.tccr3b().write(|w| w.cs3().prescale_64());
+    }
+
+    /// Charges the running task for the counts since it was last charged. Interrupts off.
+    #[inline(always)]
+    pub unsafe fn charge() {
+        unsafe {
+            // SAFETY: `start` configured Timer3; the 16-bit read needs interrupts off.
+            let now = TC3::steal().tcnt3().read().bits();
+            core::hint::assert_unchecked(CURRENT <= TASKS);
+            RUN[CURRENT] = RUN[CURRENT].wrapping_add(now.wrapping_sub(SINCE) as u32);
+            SINCE = now;
+        }
+    }
+}
+
+#[cfg(not(feature = "bench"))]
+pub use run_clock::start as start_run_clock;
+
+/// CPU time each task has used so far, in 4 µs counts (wraps after about 4.8 hours),
+/// all read at the same moment. The caller is charged up to now first, so its own
+/// figure is current too.
+#[cfg(not(feature = "bench"))]
+pub fn cpu_counts() -> [u32; TASKS] {
+    interrupt::free(|_| unsafe {
+        run_clock::charge();
+        let run = &*addr_of!(run_clock::RUN);
+        core::array::from_fn(|id| run[id])
+    })
 }
 
 /// Deepest stack use of task `id` so far, found by counting untouched paint bytes

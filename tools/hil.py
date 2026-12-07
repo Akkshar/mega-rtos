@@ -21,13 +21,16 @@ from pathlib import Path
 
 import guard
 
-STACK_SIZE = 256
+STACK_SIZE = 320  # sched.rs
 STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
 
+TASK_NAMES = ["idle", "report", "blink", "consumer", "producer", "shell"]
 REPORT = re.compile(
-    r"t=(\d+) ms\s+busy (\d+)\.(\d)%\s+switches/s=(\d+)\s+irq/s=(\d+)\s+stack: idle (\d+) "
-    r"report (\d+) blink (\d+) consumer (\d+) producer (\d+) B"
+    r"t=(\d+) ms\s+busy (\d+)\.(\d\d)%\s+switches/s=(\d+)\s+ticks/s=(\d+)\s+uart irq/s=(\d+)\s+"
+    r"stack: idle (\d+) report (\d+) blink (\d+) consumer (\d+) producer (\d+) shell (\d+) B"
 )
+TOP = re.compile(r"top: t=(\d+) ms, CPU over the last (\d+) ms")
+TOP_ROW = re.compile(r"^\s+(\d) (\w+)\s+(\d+) (\w+)\s+(\d+)\.(\d\d)\s+(\d+) B$")
 EVENT = re.compile(r"event (\d+): woke (\d+) us after give \(worst (\d+) us\)")
 BENCH = re.compile(r"bench: yield round trip min (\d+) avg (\d+) max (\d+) cycles")
 
@@ -60,39 +63,67 @@ def flash(port, elf):
     sys.exit(2)
 
 
-def capture(port, baud, seconds):
+def capture(port, baud, seconds, key_after_reports=None):
+    """Serial lines for `seconds`. With `key_after_reports=(n, key)`, sends `key` once the
+    n-th demo report line has arrived (the demo's shell answers `t` with a top table)."""
     import serial  # pyserial
 
     try:
         # Opening the port asserts DTR, which resets the Mega: we see it from the banner.
         with serial.Serial(port, baud, timeout=0.5) as ser:
             end = time.monotonic() + seconds
-            lines = []
+            lines, reports = [], 0
             while time.monotonic() < end:
                 raw = ser.readline()
                 if raw:
-                    lines.append(raw.decode("ascii", "replace").rstrip())
+                    line = raw.decode("ascii", "replace").rstrip()
+                    lines.append(line)
+                    reports += bool(REPORT.search(line))
+                    if key_after_reports and reports == key_after_reports[0]:
+                        ser.write(key_after_reports[1])
+                        key_after_reports = None
             return lines
     except serial.SerialException as e:
         print(f"serial port {port}: {e} (is deskled or a serial monitor holding it?)", file=sys.stderr)
         sys.exit(2)
 
 
-def check_demo(lines, max_latency_us, max_busy, max_irq=100):
+def parse_top(lines):
+    """The first top table in the log: {"ms": interval, "rows": {name: {...}}}, or None."""
+    for i, line in enumerate(lines):
+        head = TOP.search(line)
+        if not head:
+            continue
+        rows = {}
+        for row in lines[i + 2:i + 2 + len(TASK_NAMES)]:
+            m = TOP_ROW.match(row)
+            if m:
+                rows[m[2]] = {
+                    "id": int(m[1]), "prio": int(m[3]), "state": m[4],
+                    "cpu_pct": int(m[5]) + int(m[6]) / 100, "stack": int(m[7]),
+                }
+        return {"ms": int(head[2]), "rows": rows}
+    return None
+
+
+def check_demo(lines, max_latency_us, max_busy, max_ticks=100):
     reports = [m for m in map(REPORT.search, lines) if m]
     events = [m for m in map(EVENT.search, lines) if m]
+    top = parse_top(lines)
     # The first report covers the start-up second, so judge the steady state after it.
     steady = reports[1:]
     metrics = {
         "reports": len(reports),
         "events": int(events[-1].group(1)) if events else 0,
-        "busy_pct_max": max((int(m[2]) + int(m[3]) / 10 for m in steady), default=None),
+        "busy_pct_max": max((int(m[2]) + int(m[3]) / 100 for m in steady), default=None),
         "switches_per_s": [int(m[4]) for m in steady],
-        "irq_per_s": [int(m[5]) for m in steady],
+        "ticks_per_s": [int(m[5]) for m in steady],
+        "uart_irq_per_s": [int(m[6]) for m in steady],
         "stack_used": dict(zip(
-            ["idle", "report", "blink", "consumer", "producer"],
-            [max(int(m[i]) for m in reports) for i in range(6, 11)] if reports else [None] * 5,
+            TASK_NAMES,
+            [max(int(m[i]) for m in reports) for i in range(7, 13)] if reports else [None] * 6,
         )),
+        "top": top,
         "wake_latency_us_last": int(events[-1].group(2)) if events else None,
         "wake_latency_us_worst": int(events[-1].group(3)) if events else None,
     }
@@ -107,8 +138,13 @@ def check_demo(lines, max_latency_us, max_busy, max_irq=100):
         and metrics["wake_latency_us_worst"] <= max_latency_us,
         # Tickless idle: the tick only interrupts while tasks run or one is due, not
         # 1000 times a second.
-        f"tickless: irq/s <= {max_irq}": bool(metrics["irq_per_s"])
-        and max(metrics["irq_per_s"]) <= max_irq,
+        f"tickless: ticks/s <= {max_ticks}": bool(metrics["ticks_per_s"])
+        and max(metrics["ticks_per_s"]) <= max_ticks,
+        # The shell answered `t` (sent by `capture`) with every task.
+        "top lists every task": bool(top) and sorted(top["rows"]) == sorted(TASK_NAMES),
+        # Every 4 µs is charged to some task, so the shares add up to 100 %.
+        "top CPU adds up to 100 +- 1 %": bool(top) and bool(top["rows"])
+        and abs(sum(r["cpu_pct"] for r in top["rows"].values()) - 100) <= 1,
     }
     return metrics, checks
 
@@ -147,7 +183,7 @@ def main():
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--max-latency-us", type=int, default=1000)
     ap.add_argument("--max-busy", type=float, default=20.0)
-    ap.add_argument("--max-irq", type=int, default=100, help="demo: tick interrupts per second")
+    ap.add_argument("--max-ticks", type=int, default=100, help="demo: tick interrupts per second")
     ap.add_argument("--max-round-trip", type=int, default=2000)
     ap.add_argument("--log", help="also write the raw serial lines here")
     ap.add_argument("--force", action="store_true", help="skip the PREEMPT_RT busy check")
@@ -156,12 +192,12 @@ def main():
     guard.check(args.force)
     if not args.no_flash:
         flash(args.port, args.elf)
-    lines = capture(args.port, args.baud, args.seconds)
+    lines = capture(args.port, args.baud, args.seconds, (2, b"t") if args.mode == "demo" else None)
     if args.log:
         Path(args.log).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if args.mode == "demo":
-        metrics, checks = check_demo(lines, args.max_latency_us, args.max_busy, args.max_irq)
+        metrics, checks = check_demo(lines, args.max_latency_us, args.max_busy, args.max_ticks)
     elif args.mode == "bench":
         metrics, checks = check_bench(lines, args.max_round_trip)
     else:

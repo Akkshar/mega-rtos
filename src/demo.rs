@@ -1,4 +1,5 @@
-//! The M5 demo: five tasks exercising priorities, sleep and semaphores.
+//! The demo: six tasks exercising priorities, sleep, semaphores and the interrupt-driven
+//! UART.
 //!
 //! | id | task     | prio | does                                                   |
 //! |----|----------|------|--------------------------------------------------------|
@@ -7,15 +8,20 @@
 //! | 2  | blink    | 2    | toggles the LED every 250 ms                           |
 //! | 3  | consumer | 2    | waits on SIGNAL, measures how long the wake-up took    |
 //! | 4  | producer | 3    | every 100 ms: timestamps and gives SIGNAL              |
+//! | 5  | shell    | 2    | waits for a key: `t` prints `top`, `h` the help        |
 //!
-//! `report` and `consumer` both print, so the UART sits behind SERIAL_LOCK, a semaphore
-//! with count 1. The line formats are parsed by `tools/hil.py`; keep them in sync.
+//! `report`, `consumer` and `shell` all print, so the UART sits behind SERIAL_LOCK, a
+//! semaphore with count 1. The line formats are parsed by `tools/hil.py`; keep them in
+//! sync.
 
-use crate::sched::{self, Semaphore};
-use crate::{led::Led, tick, uart::Uart0};
+use crate::sched::{self, Semaphore, State, TASKS};
+use crate::{led::Led, tick, uart, uart::Uart0};
 use arduino_hal::prelude::*;
 use avr_device::interrupt::{self, Mutex};
 use core::cell::Cell;
+use ufmt::{uDisplay, uWrite, uwrite, uwriteln, Formatter};
+
+const NAMES: [&str; TASKS] = ["idle", "report", "blink", "consumer", "producer", "shell"];
 
 // `blink` takes the LED once; the UART stays here, shared through SERIAL_LOCK.
 static mut LED: Option<Led> = None;
@@ -37,6 +43,7 @@ pub unsafe fn spawn(led: Led, serial: Uart0) {
         sched::spawn(2, 2, blink);
         sched::spawn(3, 2, consumer);
         sched::spawn(4, 3, producer);
+        sched::spawn(5, 2, shell);
     }
 }
 
@@ -80,45 +87,143 @@ extern "C" fn consumer() -> ! {
         events += 1;
         if events % 10 == 0 {
             with_serial(|s| {
-                ufmt::uwriteln!(s, "  event {}: woke {} us after give (worst {} us)", events, latency, worst)
+                uwriteln!(s, "  event {}: woke {} us after give (worst {} us)", events, latency, worst)
                     .unwrap_infallible()
             });
         }
     }
 }
 
+/// A share of the CPU in hundredths of a percent: `counts` of 4 µs out of `ms`.
+fn hundredths(counts: u32, ms: u32) -> Pct {
+    // 4 µs per count, 1000 µs per ms, 10 000 hundredths: counts · 40 / ms. That product
+    // overflows 32 bits after 7 minutes at 100 %, and `top` can cover any stretch of time,
+    // so split it into quotient and remainder (64-bit division would add 2.8 KB of code).
+    let ms = ms.max(1);
+    Pct(counts / ms * 40 + counts % ms * 40 / ms)
+}
+
+/// Hundredths of a percent, shown as "12.34".
+struct Pct(u32);
+
+impl uDisplay for Pct {
+    fn fmt<W: uWrite + ?Sized>(&self, f: &mut Formatter<'_, W>) -> Result<(), W::Error> {
+        let frac = self.0 % 100;
+        uwrite!(f, "{}.{}{}", self.0 / 100, frac / 10, frac % 10)
+    }
+}
+
+/// CPU counts of every task but idle, summed (wrapping, so differences still work).
+fn busy_counts() -> u32 {
+    let cpu = sched::cpu_counts();
+    cpu[1..].iter().fold(0u32, |sum, &c| sum.wrapping_add(c))
+}
+
 extern "C" fn report() -> ! {
     let mut deadline = tick::now();
+    let mut last_t = deadline;
+    let mut last_busy = busy_counts();
     let mut last_switches = sched::switches();
-    let mut last_idle = sched::idle_ticks();
-    let mut last_irqs = tick::interrupts();
+    let mut last_ticks = tick::interrupts();
+    let mut last_uart = uart::interrupts();
     loop {
         deadline = deadline.wrapping_add(1000);
         sched::sleep_until(deadline);
+        let t = tick::now();
+        let busy = busy_counts();
         let switches = sched::switches();
-        let idle = sched::idle_ticks();
-        let irqs = tick::interrupts();
-        // Ticks per second = 1000, so idle ticks are idle per mille.
-        let busy = 1000u32.saturating_sub(idle.wrapping_sub(last_idle));
+        let ticks = tick::interrupts();
+        let uart_irqs = uart::interrupts();
         with_serial(|s| {
-            ufmt::uwriteln!(
+            uwriteln!(
                 s,
-                "t={} ms  busy {}.{}%  switches/s={}  irq/s={}  stack: idle {} report {} blink {} consumer {} producer {} B",
-                tick::now(),
-                busy / 10,
-                busy % 10,
+                "t={} ms  busy {}%  switches/s={}  ticks/s={}  uart irq/s={}  stack: idle {} report {} blink {} consumer {} producer {} shell {} B",
+                t,
+                hundredths(busy.wrapping_sub(last_busy), t.wrapping_sub(last_t)),
                 switches.wrapping_sub(last_switches),
-                irqs.wrapping_sub(last_irqs),
+                ticks.wrapping_sub(last_ticks),
+                uart_irqs.wrapping_sub(last_uart),
                 sched::stack_used(0),
                 sched::stack_used(1),
                 sched::stack_used(2),
                 sched::stack_used(3),
-                sched::stack_used(4)
+                sched::stack_used(4),
+                sched::stack_used(5)
             )
             .unwrap_infallible()
         });
+        last_t = t;
+        last_busy = busy;
         last_switches = switches;
-        last_idle = idle;
-        last_irqs = irqs;
+        last_ticks = ticks;
+        last_uart = uart_irqs;
     }
+}
+
+/// Waits for keys on the serial port. `t` prints a `top`-style table: every task's
+/// priority, state, share of the CPU since the last `t` (or since boot) and deepest
+/// stack use.
+extern "C" fn shell() -> ! {
+    let mut last_t = tick::now();
+    let mut last_cpu = sched::cpu_counts();
+    loop {
+        match uart::read_byte() {
+            b't' => {
+                let t = tick::now();
+                let cpu = sched::cpu_counts();
+                let ms = t.wrapping_sub(last_t);
+                with_serial(|s| top(s, t, ms, &cpu, &last_cpu));
+                last_t = t;
+                last_cpu = cpu;
+            }
+            b'\r' | b'\n' => {}
+            _ => with_serial(|s| uwriteln!(s, "keys: t = top, h = help").unwrap_infallible()),
+        }
+    }
+}
+
+fn top(s: &mut Uart0, t: u32, ms: u32, cpu: &[u32; TASKS], last: &[u32; TASKS]) {
+    uwriteln!(s, "top: t={} ms, CPU over the last {} ms", t, ms).unwrap_infallible();
+    uwriteln!(s, " id task      prio state       cpu %  stack").unwrap_infallible();
+    let running = sched::current();
+    for id in 0..TASKS {
+        let (prio, state) = sched::task_info(id);
+        let state = match state {
+            _ if id == running => "running",
+            State::Ready => "ready",
+            State::Sleeping => "sleeping",
+            State::Blocked => "blocked",
+        };
+        let pct = hundredths(cpu[id].wrapping_sub(last[id]), ms);
+        let stack = sched::stack_used(id) as u32;
+        uwrite!(s, "  {} ", id).unwrap_infallible();
+        left(s, NAMES[id], 10);
+        uwrite!(s, "{} ", prio).unwrap_infallible();
+        left(s, state, 9);
+        spaces(s, 6 - digits(pct.0 / 100));
+        uwrite!(s, "{}", pct).unwrap_infallible();
+        spaces(s, 5 - digits(stack));
+        uwriteln!(s, "{} B", stack).unwrap_infallible();
+    }
+}
+
+fn digits(mut n: u32) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+fn spaces(s: &mut Uart0, n: usize) {
+    for _ in 0..n {
+        s.write_byte(b' ');
+    }
+}
+
+/// `text`, padded with spaces to `width` columns.
+fn left(s: &mut Uart0, text: &str, width: usize) {
+    s.write_str(text).unwrap_infallible();
+    spaces(s, width.saturating_sub(text.len()));
 }

@@ -24,17 +24,28 @@ use core::cell::Cell;
 pub const HZ: u32 = 1000;
 const PRESCALER: u32 = 64;
 const OCR1A: u16 = (F_CPU / PRESCALER / HZ - 1) as u16; // 249
+/// Timer1 counts per 1 ms tick.
+const PERIOD_COUNTS: u16 = OCR1A + 1;
 
 /// Ticks since `init`. A `u32` is four bytes on an 8-bit CPU, so reading it takes
 /// four loads; if the ISR fired between them, a reader would see half an old value and
 /// half a new one. The `Mutex` only hands out the cell inside `interrupt::free`,
 /// i.e. with interrupts off, so a torn read can't compile.
 static TICKS: Mutex<Cell<u32>> = Mutex::new(Cell::new(0));
-/// How long the running tick period is, in ms: 1, or up to MAX_PERIOD while the idle
-/// task has stretched it.
-static PERIOD: Mutex<Cell<u8>> = Mutex::new(Cell::new(1));
-/// 255 periods of 250 counts end at count 63 749, which still fits OCR1A's 16 bits.
+/// 0 while the running period is a plain 1 ms one (OCR1A = 249). Otherwise OCR1A has
+/// been moved (`stretch_until`, `cut_stretch`), and the tick that ends the period adds
+/// END to TICKS instead of 1 and puts OCR1A back.
+static END: Mutex<Cell<u8>> = Mutex::new(Cell::new(0));
+/// Timer1 counts of the running period already credited to TICKS by `cut_stretch`, so
+/// `stamp` measures from the right place.
+static OFFSET: Mutex<Cell<u16>> = Mutex::new(Cell::new(0));
+/// 255 periods of 250 counts end at count 63 749, which still fits OCR1A's 16 bits (and
+/// keeps idle's gaps between run-time charges under Timer3's wrap; see sched.rs).
 const MAX_PERIOD: u8 = 255;
+/// `cut_stretch` won't move OCR1A to fewer than this many counts (32 µs) ahead of the
+/// counter: if the counter passed the new value before the write, it would miss the
+/// compare match and run on to 65 535.
+const MARGIN: u16 = 8;
 /// Tick interrupts so far (wraps). Only `report` reads it, as a per-second difference,
 /// so 16 bits are enough and cheaper to count than 32.
 static INTERRUPTS: Mutex<Cell<u16>> = Mutex::new(Cell::new(0));
@@ -55,38 +66,43 @@ pub fn init(tc1: TC1) {
     tc1.timsk1().write(|w| w.ocie1a().set_bit());
 }
 
-/// Counts one tick. Called from the tick ISR, where interrupts are already off;
-/// `free` just supplies the critical-section token the Mutex wants.
+/// Counts the tick that just came. Called from the tick ISR, where interrupts are
+/// already off; `free` just supplies the critical-section token the Mutex wants.
+///
+/// A period that ran longer than 1 ms (END != 0) takes the out-of-line path. The check
+/// is the only thing tickless idle costs the ticks that interrupt a busy task: a load,
+/// a test and a branch.
 pub fn advance() {
-    interrupt::free(|cs| {
-        let ticks = TICKS.borrow(cs);
-        ticks.set(ticks.get().wrapping_add(1));
+    let long = interrupt::free(|cs| {
         let irqs = INTERRUPTS.borrow(cs);
         irqs.set(irqs.get().wrapping_add(1));
+        let long = END.borrow(cs).get() != 0;
+        if !long {
+            let ticks = TICKS.borrow(cs);
+            ticks.set(ticks.get().wrapping_add(1));
+        }
+        long
     });
+    // Called outside the closure: a call inside it would make the compiler keep the
+    // saved SREG in a callee-saved register, one more push and pop on every tick.
+    if long {
+        end_long_period();
+    }
 }
 
-/// Called by the tick ISR after `advance` whenever the idle task was running, the only
-/// time the period that just ended can have been stretched. Counts the rest of it, goes
-/// back to 1 ms periods and returns the period's length in ms.
-///
-/// Keeping this out of `advance` means the ticks that interrupt a busy task (and decide
-/// preemption) don't pay for tickless idle; folded into `advance`, it cost each of them
-/// 9 cycles. The price moves to the end of a stretch, which updates TICKS twice: waking
-/// a sleeper from idle takes ~28 cycles longer than with the folded version.
-pub fn end_stretch() -> u8 {
+/// Credits the rest of a stretched or cut period and goes back to 1 ms periods.
+#[cold]
+#[inline(never)]
+fn end_long_period() {
     interrupt::free(|cs| {
-        let period = PERIOD.borrow(cs).replace(1);
-        if period != 1 {
-            // The counter restarted from 0 at the compare match a few µs ago, so it is
-            // still far below 249 and can't miss the new, nearer match.
-            // SAFETY: only this module writes OCR1A, always with interrupts off.
-            unsafe { TC1::steal() }.ocr1a().write(|w| w.set(OCR1A));
-            let ticks = TICKS.borrow(cs);
-            ticks.set(ticks.get().wrapping_add(period as u32 - 1));
-        }
-        period
-    })
+        let ticks = TICKS.borrow(cs);
+        ticks.set(ticks.get().wrapping_add(END.borrow(cs).replace(0) as u32));
+        OFFSET.borrow(cs).set(0);
+        // The counter restarted from 0 at the compare match a few µs ago, so it is still
+        // far below 249 and can't miss the new, nearer match.
+        // SAFETY: only this module writes OCR1A, always with interrupts off.
+        unsafe { TC1::steal() }.ocr1a().write(|w| w.set(OCR1A));
+    });
 }
 
 /// Tickless idle: makes the running period end at tick `wake` instead of after 1 ms, or
@@ -95,18 +111,19 @@ pub fn end_stretch() -> u8 {
 /// would only have found nothing to do.
 ///
 /// The count stays exact. Timer1 keeps counting the same 4 µs steps; the compare match
-/// just comes N · 250 counts after the period began instead of 250, and the ISR then
-/// adds N to TICKS (`advance` 1, `end_stretch` the rest). No time is estimated, so the
-/// clock can't drift.
+/// just comes N · 250 counts after the period began instead of 250, and `advance` then
+/// adds N to TICKS. No time is estimated, so the clock can't drift.
 ///
-/// This relies on the tick interrupt being the only thing that makes tasks Ready (the
-/// UART is polled; no other interrupt is enabled), and on the tick that ends a stretch
-/// going back to 1 ms. So only the idle task ever runs inside a stretched period, and
-/// nothing can move NEXT_WAKE earlier while one runs. An interrupt that wakes a task
-/// (UART receive, say) would first have to cut the stretch short at the next whole
-/// millisecond.
+/// Tasks only ever run in 1 ms periods with TICKS up to date: the tick ends a stretch
+/// before it wakes anyone, and an interrupt handler that wakes a task first calls
+/// `cut_stretch`. So nothing can move NEXT_WAKE earlier while a stretch runs.
 pub fn stretch_until(wake: u32) {
     interrupt::free(|cs| {
+        // Already stretched: another interrupt (the UART's) woke the CPU and then let
+        // idle carry on. The period still ends where it should.
+        if END.borrow(cs).get() != 0 {
+            return;
+        }
         let ahead = wake.wrapping_sub(TICKS.borrow(cs).get()) as i32;
         if ahead <= 1 {
             return; // due at the end of this period anyway
@@ -117,14 +134,70 @@ pub fn stretch_until(wake: u32) {
         // CTC mode doesn't buffer OCR1A: a write takes effect at once. Raising it is safe,
         // since the counter is somewhere in 0..=249 and still has to pass the new value.
         tc1.ocr1a().write(|w| w.set(n as u16 * (OCR1A + 1) - 1));
-        PERIOD.borrow(cs).set(n);
+        END.borrow(cs).set(n);
         // With interrupts off, the 1 ms compare match may have come already: then the
         // counter has wrapped, the tick is pending and must count as 1 ms. Checking after
         // the write leaves no gap for a match to slip through unnoticed.
         if tc1.tifr1().read().ocf1a().bit_is_set() {
             tc1.ocr1a().write(|w| w.set(OCR1A));
-            PERIOD.borrow(cs).set(1);
+            END.borrow(cs).set(0);
         }
+    });
+}
+
+/// For an interrupt handler that has just woken a task while the CPU was idle in a
+/// stretched period: credits the whole milliseconds that have passed, so `now()` is
+/// right for the woken task, and moves the period's end to the next millisecond, so it
+/// gets its 1 ms ticks from then on. Interrupts are off.
+pub fn cut_stretch() {
+    interrupt::free(|cs| {
+        let end = END.borrow(cs).get();
+        if end < 2 {
+            return; // the period ends within the next 1–2 ms anyway
+        }
+        // SAFETY: only this module writes OCR1A, always with interrupts off.
+        let tc1 = unsafe { TC1::steal() };
+        let raw = tc1.tcnt1().read().bits();
+        // Checked after the read: if the flag is still clear, `raw` is from before any wrap.
+        if tc1.tifr1().read().ocf1a().bit_is_set() {
+            return; // the stretch has just ended; the pending tick credits all of it
+        }
+        // Counts since TICKS, then the whole ms in them: `done` ms end at count `at`.
+        // No `t / 250`: the AVR has no divide instruction, and LLVM's multiply by the
+        // reciprocal calls a 32-bit software multiply. t / 256 is at most 6 short of
+        // t / 250 for t < 64 000, so start there and take the remainder down by 4, 2
+        // and 1 ms. (A loop stepping 1 ms at a time gets turned back into the division.)
+        let base = OFFSET.borrow(cs).get();
+        let t = raw.wrapping_sub(base);
+        let mut done = t >> 8;
+        let mut at = done * PERIOD_COUNTS;
+        if t - at >= 4 * PERIOD_COUNTS {
+            done += 4;
+            at += 4 * PERIOD_COUNTS;
+        }
+        if t - at >= 2 * PERIOD_COUNTS {
+            done += 2;
+            at += 2 * PERIOD_COUNTS;
+        }
+        if t - at >= PERIOD_COUNTS {
+            done += 1;
+            at += PERIOD_COUNTS;
+        }
+        // End at the next ms boundary, or the one after if the counter is nearly there.
+        let mut left: u8 = 1;
+        let mut stop_at = at + PERIOD_COUNTS;
+        if stop_at - t < MARGIN {
+            left = 2;
+            stop_at += PERIOD_COUNTS;
+        }
+        if done + left as u16 >= end as u16 {
+            return; // no earlier than the stretch ends anyway
+        }
+        tc1.ocr1a().write(|w| w.set(base + stop_at - 1));
+        let ticks = TICKS.borrow(cs);
+        ticks.set(ticks.get().wrapping_add(done as u32));
+        OFFSET.borrow(cs).set(base + at);
+        END.borrow(cs).set(left);
     });
 }
 
@@ -159,14 +232,17 @@ pub fn stamp() -> Stamp {
         // SAFETY: read-only access to registers `init` configured. 16-bit timer reads
         // go through a shared TEMP register, which is why this runs with interrupts off.
         let tc1 = unsafe { TC1::steal() };
-        let counts = tc1.tcnt1().read().bits();
-        let mut ticks = TICKS.borrow(cs).get();
-        // With interrupts off, the counter can have wrapped while the tick ISR is
-        // still pending. Then the tick count is a period behind the counter: correct it.
-        if tc1.tifr1().read().ocf1a().bit_is_set() && counts < OCR1A / 2 {
-            ticks = ticks.wrapping_add(PERIOD.borrow(cs).get() as u32);
+        let raw = tc1.tcnt1().read().bits();
+        let ticks = TICKS.borrow(cs).get();
+        // With interrupts off, the counter can have wrapped while the tick ISR is still
+        // pending. Then the tick count is a period behind the counter: correct it.
+        if tc1.tifr1().read().ocf1a().bit_is_set() && raw < OCR1A / 2 {
+            let end = END.borrow(cs).get();
+            let period = if end == 0 { 1 } else { end as u32 };
+            return Stamp { ticks: ticks.wrapping_add(period), counts: raw };
         }
-        Stamp { ticks, counts }
+        // Counts since TICKS: after `cut_stretch` that is not where the period began.
+        Stamp { ticks, counts: raw - OFFSET.borrow(cs).get() }
     })
 }
 

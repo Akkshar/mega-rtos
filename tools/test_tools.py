@@ -12,12 +12,20 @@ import hil
 import la
 
 DEMO_LOG = """\
-mega-rtos M5 demo: 5 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-t=1000 ms  busy 4.1%  switches/s=61  irq/s=39  stack: idle 40 report 120 blink 60 consumer 90 producer 70 B
+mega-rtos M5 demo: 6 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+t=1001 ms  busy 0.20%  switches/s=37  ticks/s=12  uart irq/s=71  stack: idle 65 report 120 blink 60 consumer 90 producer 70 shell 150 B
   event 10: woke 36 us after give (worst 52 us)
-t=2000 ms  busy 2.3%  switches/s=58  irq/s=39  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
+t=2001 ms  busy 0.43%  switches/s=39  ticks/s=16  uart irq/s=187  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 150 B
+top: t=2035 ms, CPU over the last 2034 ms
+ id task      prio state       cpu %  stack
+  0 idle      0 ready        99.53   86 B
+  1 report    1 sleeping      0.28  159 B
+  2 blink     2 sleeping      0.01   67 B
+  3 consumer  2 blocked       0.12  115 B
+  4 producer  3 sleeping      0.05   80 B
+  5 shell     2 running       0.00  219 B
   event 20: woke 40 us after give (worst 52 us)
-t=3000 ms  busy 2.4%  switches/s=58  irq/s=39  stack: idle 40 report 121 blink 60 consumer 92 producer 70 B
+t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 219 B
 """
 
 BENCH_LOG = """\
@@ -82,19 +90,35 @@ class TestHilParsers(unittest.TestCase):
     def test_demo(self):
         metrics, checks = hil.check_demo(DEMO_LOG.splitlines(), max_latency_us=1000, max_busy=20)
         self.assertEqual(metrics["reports"], 3)
-        self.assertEqual(metrics["busy_pct_max"], 2.4)  # the start-up second is skipped
+        self.assertEqual(metrics["busy_pct_max"], 0.43)  # the start-up second is skipped
         self.assertEqual(metrics["stack_used"]["report"], 121)
+        self.assertEqual(metrics["stack_used"]["shell"], 219)
         self.assertEqual(metrics["wake_latency_us_worst"], 52)
-        self.assertEqual(metrics["irq_per_s"], [39, 39])
+        self.assertEqual(metrics["ticks_per_s"], [16, 16])
+        self.assertEqual(metrics["uart_irq_per_s"], [187, 188])
+        top = metrics["top"]
+        self.assertEqual(top["ms"], 2034)
+        self.assertEqual(top["rows"]["shell"], {"id": 5, "prio": 2, "state": "running", "cpu_pct": 0.0, "stack": 219})
+        self.assertEqual(top["rows"]["idle"]["cpu_pct"], 99.53)
         self.assertTrue(all(checks.values()), checks)
 
     def test_demo_fails_without_tickless(self):
-        log = DEMO_LOG.replace("irq/s=39", "irq/s=1000")
+        log = DEMO_LOG.replace("ticks/s=16", "ticks/s=1000")
         _, checks = hil.check_demo(log.splitlines(), max_latency_us=1000, max_busy=20)
-        self.assertFalse(checks["tickless: irq/s <= 100"])
+        self.assertFalse(checks["tickless: ticks/s <= 100"])
+
+    def test_demo_top_checks(self):
+        no_top = [l for l in DEMO_LOG.splitlines() if not l.startswith((" id", "  0", "  1", "  2", "  3", "  4", "  5", "top"))]
+        _, checks = hil.check_demo(no_top, max_latency_us=1000, max_busy=20)
+        self.assertFalse(checks["top lists every task"])
+        # A task missing from the run-time accounting would leave the shares short of 100 %.
+        log = DEMO_LOG.replace("99.53", "97.53")
+        _, checks = hil.check_demo(log.splitlines(), max_latency_us=1000, max_busy=20)
+        self.assertTrue(checks["top lists every task"])
+        self.assertFalse(checks["top CPU adds up to 100 +- 1 %"])
 
     def test_demo_fails_on_deep_stack(self):
-        log = DEMO_LOG.replace("report 121", "report 240")
+        log = DEMO_LOG.replace("report 121", "report 300")
         _, checks = hil.check_demo(log.splitlines(), max_latency_us=1000, max_busy=20)
         self.assertFalse(checks["stack headroom >= 32 B"])
 

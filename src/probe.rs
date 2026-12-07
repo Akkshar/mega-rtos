@@ -3,8 +3,9 @@
 //!   D22 (PA0)        toggles on every tick interrupt: 1 ms apart, or longer while the
 //!                    idle task has stretched the period (tickless idle, tick.rs)
 //!   D23–D25 (PA1–3)  the running task's ID in binary, updated on every switch
-//!   D26 (PA4)        high while the CPU is awake: the tick ISR raises it first thing,
-//!                    the idle task lowers it right before `sleep` (both in sched.rs)
+//!   D26 (PA4)        high while the CPU is awake: the tick and UART vectors raise it
+//!                    first thing (sched.rs, uart.rs), the idle task lowers it right
+//!                    before `sleep` (sched.rs)
 //!
 //! In the `bench-preempt` build D25 belongs to the two benchmark tasks instead: each
 //! one drives it from its own loop (`mark`), so a D25 edge shows the moment the next

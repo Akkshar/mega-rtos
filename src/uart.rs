@@ -9,9 +9,19 @@
 //! resynchronises on every start bit, so roughly ±2 % total error between the two
 //! ends still works. Double speed halves the divider step, which halves the worst-case
 //! rounding error; that's why it's on.
+//!
+//! In the demo both directions are interrupt-driven. Writes go into a 128-byte ring
+//! buffer that the "data register empty" interrupt drains one byte at a time (the
+//! USART holds only one byte besides the one it is shifting out, and the ATmega2560 has
+//! no DMA). Received bytes land in a 16-byte buffer that `read_byte` takes from. A task
+//! that finds the transmit buffer full or the receive buffer empty blocks instead of
+//! spinning, and the interrupt wakes it (`sched::wake_from_isr`). The benchmarks keep
+//! the polled version, so no UART interrupt lands in a switch they measure.
 
 use arduino_hal::pac::USART0;
 use core::convert::Infallible;
+#[cfg(not(feature = "bench"))]
+use {crate::sched, avr_device::interrupt, core::arch::asm, core::arch::naked_asm};
 
 pub const F_CPU: u32 = 16_000_000;
 
@@ -32,17 +42,47 @@ impl Uart0 {
         // UCSZ0 = 0b11 → 8-bit characters. The other fields are left at 0, which means
         // asynchronous mode, parity off and 1 stop bit.
         usart.ucsr0c().write(|w| w.ucsz0().chr8());
-        usart.ucsr0b().write(|w| w.txen0().set_bit().rxen0().set_bit());
+        usart.ucsr0b().write(|w| {
+            let w = w.txen0().set_bit().rxen0().set_bit();
+            // The demo receives by interrupt ("receive complete"). The transmit
+            // interrupt is switched on only while there is something to send.
+            if cfg!(feature = "bench") { w } else { w.rxcie0().set_bit() }
+        });
 
         Uart0 { usart, ubrr }
     }
 
     /// Busy-waits until the transmit buffer is free, then queues one byte.
+    #[cfg(feature = "bench")]
     pub fn write_byte(&mut self, byte: u8) {
         // UDRE0 ("data register empty") is set once the previous byte has moved
         // from UDR0 into the shift register.
         while self.usart.ucsr0a().read().udre0().bit_is_clear() {}
         self.usart.udr0().write(|w| w.set(byte));
+    }
+
+    /// Queues one byte for the transmit interrupt, blocking while the buffer is full.
+    #[cfg(not(feature = "bench"))]
+    pub fn write_byte(&mut self, byte: u8) {
+        // Before the scheduler starts (main's banner), interrupts are off: nothing would
+        // drain the buffer, and there is no task to block. Then send by polling.
+        let interrupts_on = interrupts_enabled();
+        interrupt::free(|_| unsafe {
+            while TX_HEAD.wrapping_sub(TX_TAIL) as usize == TX_SIZE {
+                if interrupts_on {
+                    TX_WAITING = true;
+                    sched::block_on(chan(&raw const TX)); // `on_udre` wakes us
+                } else {
+                    while self.usart.ucsr0a().read().udre0().bit_is_clear() {}
+                    self.usart.udr0().write(|w| w.set(TX[TX_TAIL as usize % TX_SIZE]));
+                    TX_TAIL = TX_TAIL.wrapping_add(1);
+                }
+            }
+            TX[TX_HEAD as usize % TX_SIZE] = byte;
+            TX_HEAD = TX_HEAD.wrapping_add(1);
+            // Fires at once if UDR0 is free, and then once per byte until the buffer is empty.
+            self.usart.ucsr0b().modify(|_, w| w.udrie0().set_bit());
+        });
     }
 
     /// The baud rate the hardware really runs at, after UBRR's integer rounding.
@@ -59,6 +99,124 @@ impl Uart0 {
 /// division rounds instead of truncating.
 const fn ubrr_for(baud: u32) -> u16 {
     ((F_CPU + 4 * baud) / (8 * baud) - 1) as u16
+}
+
+// The ring buffers. The indices are free-running u8s: the fill level is head − tail
+// (wrapping), and `% SIZE` (a power of two, so just a mask) picks the slot. All of this
+// is touched only with interrupts off: by tasks inside `interrupt::free`, and by the
+// handlers.
+#[cfg(not(feature = "bench"))]
+const TX_SIZE: usize = 128;
+#[cfg(not(feature = "bench"))]
+const RX_SIZE: usize = 16;
+#[cfg(not(feature = "bench"))]
+static mut TX: [u8; TX_SIZE] = [0; TX_SIZE];
+#[cfg(not(feature = "bench"))]
+static mut TX_HEAD: u8 = 0;
+#[cfg(not(feature = "bench"))]
+static mut TX_TAIL: u8 = 0;
+/// A writer is blocked on a full buffer.
+#[cfg(not(feature = "bench"))]
+static mut TX_WAITING: bool = false;
+#[cfg(not(feature = "bench"))]
+static mut RX: [u8; RX_SIZE] = [0; RX_SIZE];
+#[cfg(not(feature = "bench"))]
+static mut RX_HEAD: u8 = 0;
+#[cfg(not(feature = "bench"))]
+static mut RX_TAIL: u8 = 0;
+#[cfg(not(feature = "bench"))]
+static mut RX_WAITING: bool = false;
+/// UART interrupts so far (wraps), for the demo's report.
+#[cfg(not(feature = "bench"))]
+static mut INTERRUPTS: u16 = 0;
+
+#[cfg(not(feature = "bench"))]
+fn chan<T>(p: *const T) -> *const () {
+    p as *const ()
+}
+
+#[cfg(not(feature = "bench"))]
+fn interrupts_enabled() -> bool {
+    let sreg: u8;
+    // SAFETY: reads SREG (I/O address 0x3F); the I flag is bit 7.
+    unsafe { asm!("in {0}, 0x3f", out(reg) sreg) };
+    sreg & 0x80 != 0
+}
+
+/// Takes the next received byte, blocking until one arrives.
+#[cfg(not(feature = "bench"))]
+pub fn read_byte() -> u8 {
+    interrupt::free(|_| unsafe {
+        while RX_HEAD == RX_TAIL {
+            RX_WAITING = true;
+            sched::block_on(chan(&raw const RX)); // `on_rx` wakes us
+        }
+        let byte = RX[RX_TAIL as usize % RX_SIZE];
+        RX_TAIL = RX_TAIL.wrapping_add(1);
+        byte
+    })
+}
+
+/// UART interrupts so far, wrapping at 65 536.
+#[cfg(not(feature = "bench"))]
+pub fn interrupts() -> u16 {
+    interrupt::free(|_| unsafe { INTERRUPTS })
+}
+
+/// USART0 "receive complete" (vector 25) and "data register empty" (vector 26). Like
+/// the tick vector, each raises the awake pin (D26) with its first instruction and then
+/// jumps to the handler, which saves the registers it uses and ends in `reti`.
+#[cfg(not(feature = "bench"))]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __vector_25() {
+    naked_asm!("sbi 0x02, 4", "jmp {h}", h = sym on_rx);
+}
+
+#[cfg(not(feature = "bench"))]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __vector_26() {
+    naked_asm!("sbi 0x02, 4", "jmp {h}", h = sym on_udre);
+}
+
+#[cfg(not(feature = "bench"))]
+extern "avr-interrupt" fn on_rx() {
+    unsafe {
+        INTERRUPTS = INTERRUPTS.wrapping_add(1);
+        // Reading UDR0 clears the interrupt. A byte that finds the buffer full is lost.
+        let byte = USART0::steal().udr0().read().bits();
+        if (RX_HEAD.wrapping_sub(RX_TAIL) as usize) < RX_SIZE {
+            RX[RX_HEAD as usize % RX_SIZE] = byte;
+            RX_HEAD = RX_HEAD.wrapping_add(1);
+        }
+        if RX_WAITING {
+            RX_WAITING = false;
+            sched::wake_from_isr(chan(&raw const RX));
+        }
+    }
+}
+
+#[cfg(not(feature = "bench"))]
+extern "avr-interrupt" fn on_udre() {
+    unsafe {
+        INTERRUPTS = INTERRUPTS.wrapping_add(1);
+        let usart = USART0::steal();
+        if TX_HEAD != TX_TAIL {
+            usart.udr0().write(|w| w.set(TX[TX_TAIL as usize % TX_SIZE]));
+            TX_TAIL = TX_TAIL.wrapping_add(1);
+        }
+        let left = TX_HEAD.wrapping_sub(TX_TAIL) as usize;
+        if left == 0 {
+            // The interrupt stays pending as long as UDR0 is empty: switch it off.
+            usart.ucsr0b().modify(|_, w| w.udrie0().clear_bit());
+        }
+        // Wake a blocked writer once half the buffer is free, not after every byte.
+        if TX_WAITING && left <= TX_SIZE / 2 {
+            TX_WAITING = false;
+            sched::wake_from_isr(chan(&raw const TX));
+        }
+    }
 }
 
 impl ufmt::uWrite for Uart0 {

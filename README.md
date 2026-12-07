@@ -211,9 +211,9 @@ over the whole capture). The details:
   match may already have come in that time. `stretch_until` writes OCR1A first and then checks the
   compare flag: if it is set, the counter has wrapped, so it goes back to 1 ms and the pending tick
   counts as 1 ms.
-- It relies on the tick being the only interrupt that makes a task Ready (the UART is polled), so
-  only the idle task ever runs inside a stretched period. An interrupt-driven UART would have to cut
-  a stretch short at the next whole millisecond before waking a task.
+- This version relied on the tick being the only interrupt that makes a task Ready (the UART was
+  polled), so only the idle task ever ran inside a stretched period. The interrupt-driven UART
+  below has to cut a stretch short before it wakes a task ([`cut_stretch`](#cutting-a-stretch-short)).
 
 | Demo on the analyser | 1 ms tick | step 1: sorted sleepers | step 2: tickless idle |
 |---|---|---|---|
@@ -232,7 +232,8 @@ come only while `report` and `consumer` print, which both do right after each wh
 prints busy-wait on the polled UART for ~28 ms, which also leaves the 72 ms gap to the next
 `producer` wake. `report` (2.0 % of the time)
 and `consumer`'s prints (0.9 %) are nearly all of the remaining awake time, so the next win is an
-interrupt-driven UART. hil.py now checks `irq/s <= 100`. The demo's own busy figure stays at
+interrupt-driven UART ([next section](#after-tickless-an-interrupt-driven-uart-a-shell-and-top)).
+hil.py now checks `irq/s <= 100` (since renamed `ticks/s`). The demo's own busy figure stays at
 2.7–2.8 %: it counts ticks that found a task running, and the do-nothing ticks always counted as
 idle. The wake after a semaphore give is 88–92 µs, as after step 1 (76 µs with the 1 ms tick; the
 difference is the sorted insert). The deepest idle stack went 65 → 57 → 61 B: `on_tick` runs on
@@ -249,9 +250,155 @@ measured on the analyser, C judged from the disassembly):
 | **B: `end_stretch`, only on ticks that find idle running** | **±0** (29.33 µs) | +44 cycles (38.75 µs): the tick count is updated twice |
 | C: `advance(CURRENT == IDLE)` | ~+12: the compiler loads `CURRENT` first and keeps the generic add | ~+16 |
 
-B is what's in the code. The tick that preempts a busy task is the real-time path, and the slower
-path only runs when the CPU has just been idle. FreeRTOS splits it the same way: its tick handler stays
+B went in first. The tick that preempts a busy task is the real-time path, and the slower path
+only ran when the CPU had just been idle. FreeRTOS splits it the same way: its tick handler stays
 the same, and the idle task's tickless code steps the tick count forward (`vTaskStepTick`).
+The interrupt-driven UART broke B's assumption: after a UART interrupt cuts a stretch short, the
+tick that ends the shortened period finds the woken task running, not idle. The bookkeeping is back
+in `advance`, split so busy ticks pay little ([below](#where-the-stretch-bookkeeping-goes-now)).
+
+## After tickless: an interrupt-driven UART, a shell and `top`
+
+Tickless idle left the polled UART as most of the CPU's awake time: `report` and `consumer` spun on
+the "data register empty" flag for every byte they printed, about 28 ms in every second. Now both
+directions of the UART are interrupt-driven, a sixth task (`shell`, priority 2) waits for keys, and
+`t` prints a `top` table whose CPU shares come from a run-time clock:
+
+```
+top: t=2036 ms, CPU over the last 2035 ms
+ id task      prio state       cpu %  stack
+  0 idle      0 ready        99.49   93 B
+  1 report    1 sleeping      0.27  152 B
+  2 blink     2 sleeping      0.01   67 B
+  3 consumer  2 blocked       0.12  115 B
+  4 producer  3 sleeping      0.05   80 B
+  5 shell     2 running       0.00  224 B
+```
+
+`stack` is each task's high-water mark out of 320 B. The analyser's task timeline over a capture of
+the same firmware puts idle at 99.50 %.
+
+### The UART driver
+
+- Writes go into a 128-byte ring buffer. The USART holds one byte besides the one it is shifting
+  out, and the ATmega2560 has no DMA, so the "data register empty" (UDRE) interrupt moves one byte
+  at a time, every 175 µs at 57 142 baud, and switches itself off when the buffer is empty.
+- Received bytes land in a 16-byte buffer that `read_byte` takes from.
+- Both rings use free-running `u8` indices. With a power-of-two size, the wrapping `head - tail` is
+  the fill level and `index % size` compiles to a mask: no division, and no count that the task and
+  the interrupt would both have to update.
+- A task that finds the transmit buffer full blocks instead of spinning. The UDRE handler wakes it
+  once the buffer is half empty, not after every byte, so a long print costs one switch per 64 bytes.
+- Before the scheduler starts (the banner) there is no task to block, so a full buffer is drained by
+  polling. `write_byte` tells the two cases apart by the I flag in SREG.
+- Both vectors are naked: `sbi` raises D26 first, then they jump to `extern "avr-interrupt"`
+  handlers, so the analyser's awake signal covers UART interrupts too.
+- The benchmarks keep the polled driver, so no UART interrupt lands in a switch they time.
+
+### Waking a task from an interrupt
+
+A blocked task now records what it waits for: `block_on(chan)` takes any address as a wait channel,
+and `wake(chan)` makes every task waiting on it Ready, like Unix's `sleep`/`wakeup`. The semaphore
+waits on its own address and the UART on its buffers', so one mechanism serves both.
+
+`wake_from_isr` is the interrupt side. If a task it woke outranks the one the interrupt landed in,
+the handler calls `yield_now` itself (FreeRTOS's `portYIELD_FROM_ISR`). The switch frame goes on
+the interrupted task's stack, on top of the registers the handler saved, and when that task is
+picked again it returns through the rest of the handler and its `reti`. Both together take about
+80 B, which is why `STACK_SIZE` went from 256 to 320 B.
+
+### Cutting a stretch short
+
+A key can arrive 80 ms into a 100 ms stretch. The woken `shell` needs the right time from `now()`,
+and from then on its 1 ms ticks for time slices and sleeps. `cut_stretch`, called by `wake_from_isr`
+before it switches, reads Timer1's counter, credits the whole milliseconds that have passed to the
+tick count, and moves the compare match to the next millisecond boundary. If that boundary is less
+than 8 counts (32 µs) away it takes the one after: a compare value the counter has already passed
+would make it run on to 65 535 and wrap, a 262 ms tick. `OFFSET` keeps the counts already credited,
+so the end of the period adds only the rest, and `stamp()` subtracts them.
+
+Counting the whole milliseconds is a division by 250, and the AVR has no divide instruction. Three
+versions, timed from the receive interrupt's first instruction (D26 rising) to `shell`'s ID on
+D23–D25, 6 keys each:
+
+| `done = t / 250` written as | compiles to | receive interrupt → `shell` chosen, median |
+|---|---|---|
+| `t / 250` | a multiply by the reciprocal: a call to the 32-bit software multiply `__mulsi3` | 51.25 µs |
+| `t >> 8`, then a loop over steps of `[4, 2, 1]` ms | general 16-bit `mul` sequences, one more saved register | 56.5 µs |
+| **`t >> 8`, then the three steps written out** | **constants only** | **48.1 µs** |
+
+`t >> 8` (a division by 256) is never more than 6 short of `t / 250` for a count a stretch can reach,
+so steps of 4, 2 and 1 ms always finish the job (checked on the host for all 63 750 counts). A loop
+stepping 1 ms at a time doesn't work: LLVM recognises it and turns it back into the division. The
+transmit side takes the same path: when the UDRE interrupt wakes `shell` during a `top` print, it
+is chosen 48.5 µs after the interrupt.
+
+### Where the stretch bookkeeping goes now
+
+The tick that ends a cut period can find any task running, so `advance` checks on every tick whether
+the period was a long one (a load, a compare and a branch) and only then calls `end_long_period`,
+which is `#[cold]` and out of line. The call sits outside `advance`'s `interrupt::free` closure:
+inside it, the compiler kept the saved SREG in a callee-saved register across the call, which cost
+a push and a pop on every tick. On `bench-preempt`, where every tick interrupts a busy task, the
+D22 toggle moved from 8.67 to 9.0 µs after the D11 edge (about 5 cycles), and tick → next task
+running stayed at 29.33 µs.
+
+### Run-time stats for `top`
+
+Timer3 free-runs at clk/64, the same 4 µs counts as Timer1. `next_task` charges the counts since the
+last switch to the outgoing task, and idle charges itself before each sleep. The 16-bit counter
+wraps every 262 ms and the longest stretch is 255 ms, so with idle charging once per sleep, no
+task's time can wrap unseen. Every count goes to some task, so the shares add up to 100 % by
+construction, and `hil.py` checks that they do (±1 % for rounding). The report line's `busy` comes
+from these counts now too (0.43–0.47 % in a steady second), not from counting ticks that found a
+task running. The percentages are `counts / ms * 40 + counts % ms * 40 / ms` in hundredths of a
+percent (1 ms = 250 counts): splitting off the remainder keeps the product inside a `u32`, where
+the first version's `u64` arithmetic pulled in 2.8 KB of 64-bit division.
+
+The cost, measured against a build whose `charge()` returns at once:
+
+| Demo on the analyser | without run-time stats | with |
+|---|---|---|
+| tick → woken `producer` chosen, median | 38.0 µs | 41.5 µs |
+| `producer` chosen → `consumer` chosen, median | 55.75 µs | 61.1 µs |
+| CPU awake for a UART interrupt that wakes no task | 8.5 µs | 11.75 µs |
+| CPU awake | 0.67 % | 0.78 % |
+
+About 3.5–5 µs per switch (reading Timer3, a 32-bit add into the task's total, and four more saved
+registers in `next_task`), plus 3.25 µs on every idle wake-up. FreeRTOS's run-time stats
+(`configGENERATE_RUN_TIME_STATS`) are built the same way and are a build option for the same reason;
+here the bench builds leave them out.
+
+### Results
+
+| Demo on the analyser | tickless idle | interrupt-driven UART + `top` |
+|---|---|---|
+| CPU awake (D26 high) | 3.01 % | **0.78 %** |
+| wake-ups from sleep per second | 12.1 | 181 |
+| tick interrupts per second | 40 | **16.3** |
+| tick → woken `producer` chosen, median | 38.75 µs | 41.5 µs |
+| `producer` chosen → `consumer` chosen, median | 55.75 µs | 61.1 µs |
+| ISR latency, D11 → D22, median | 8.75 µs | 11.5 µs |
+| receive interrupt → `shell` chosen, median | – | 48.1 µs |
+| `bench-preempt`: tick → next task running, median (12 MHz) | 29.33 µs | 29.33 µs |
+
+- Wake-ups went up 15×, but each is now a UART interrupt that keeps the CPU awake for 11.75 µs,
+  where the printing tasks used to keep it awake for ~28 ms a second. `report`'s share of the time
+  fell from 2.0 % to 0.29 %.
+- The 1 ms ticks that came while tasks printed are gone, so the tick interrupts fell to 16 a second.
+- The ISR latency median moved because most ticks now end a stretch, and `end_long_period` runs
+  before the D22 toggle. Ticks that find a task running still toggle it after 9 µs (the minimum).
+- The two task-to-task paths are slower by the run-time stats' cost (previous table). The demo's
+  own measurement of `consumer` waking after a give went from 88–92 to 100 µs.
+- Demo size: 8 254 → 14 876 B flash, 1 583 → 2 640 B RAM. Most of the flash is number formatting:
+  `ufmt` inlines its formatting code at every `{}`, so `report` (13 numbers per line) grew by 2.2 KB
+  to 3.4 KB, and `shell` with its table is 1.9 KB. The RAM is the sixth stack and the larger
+  stacks (6 × 320 B), the two rings (144 B), and 222 B more `.data`: on the AVR, string literals
+  are copied into RAM at start-up unless they are put in program memory, and `top`'s text is new.
+
+`hil.py` now sends `t` after the second report and checks that `top` lists all six tasks and that
+their shares add up to 100 ± 1 %. With `ticks/s <= 100` that makes 9 checks, all passing on the
+board: busy 0.47 %, deepest stack `shell` at 224 of 320 B, worst wake after a give 100 µs.
 
 ## Measuring (M6) and testing (M7)
 
@@ -260,7 +407,7 @@ the same, and the idle task's tickless code steps the tick count forward (`vTask
 | D5 (CH6) | D11 (OC1A) | Timer1 toggles it **in hardware** at every tick |
 | D1 (CH2) | D22 | the tick ISR toggles it in software |
 | D2–D4 (CH3–CH5) | D23–D25 | running task ID, bits 0–2 (`bench-preempt`: D23–D24 only; D25 is set by the running task itself) |
-| D6 (CH7) | D26 | high while the CPU is awake (raised by the tick vector, lowered by idle before `sleep`) |
+| D6 (CH7) | D26 | high while the CPU is awake (raised by the tick and UART vectors, lowered by idle before `sleep`) |
 
 D0 (CH1) and the analyser's GND lead stay on the Raspberry Pi for the PREEMPT_RT study, so nothing
 moves on the Pi's header. The Mega shares ground with the analyser through the laptop's USB.
@@ -271,6 +418,9 @@ cargo build --release && cp target/avr-none/release/mega-rtos.elf target/fw/mega
 cargo build --release --features bench && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
 cargo build --release --features bench-detail   # bench plus next_task/pick timings (a few cycles slower)
 cargo build --release --features bench-preempt && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-preempt.elf
+
+# Flash the demo and open the serial console at 57600 baud: t = top, h = help
+cargo run --release
 
 # Flash, read the serial output, check the numbers, print JSON (exit 0 = pass)
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-demo.elf --mode demo
