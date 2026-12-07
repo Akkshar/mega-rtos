@@ -170,15 +170,28 @@ Each milestone ends with a number you measured, not just "it works".
   see [Tickless idle](#after-the-roadmap-tickless-idle)); and let `yield_now()` skip saving the
   call-clobbered registers, which the compiler already assumes a call destroys (needs a marker in
   the frame so `restore` knows which kind it is popping).
-- [ ] **M7: hardware-in-the-loop CI.** A self-hosted runner on the machine the Mega is plugged into
-  flashes it, runs the benchmark and the demo, and checks the serial output (later: analyser timings too).
+- [x] **M7: hardware-in-the-loop CI.** A self-hosted runner on the machine the Mega is plugged into
+  flashes it, runs the benchmark, the priority-inversion test and the demo, and checks the serial
+  output (later: analyser timings too).
   *Workflows*: `.github/workflows/build.yml` (GitHub-hosted, on every push: all builds + tool tests)
   and `hil.yml` (self-hosted runner labelled `mega2560`: flash, run, check, upload the logs).
   *Runner registered 2026-11-29*: the Mega is plugged into the laptop (not the Pi, as first
-  planned), so the runner runs there as the logged-in user, which gives it cargo, avr-gcc, avrdude,
-  uv and Git Bash. `hil.yml` stays manual (Actions → hil → Run workflow): the laptop also runs the
-  PREEMPT_RT study's analyser captures, and although `hil.py` refuses to flash during one (exit 3),
-  the job's `cargo build` would still load the CPU first.
+  planned), so the runner runs there as the logged-in user rather than as a service, to use the
+  toolchain installed for that user. `hil.yml` stays manual (Actions → hil → Run workflow): the
+  laptop also runs the PREEMPT_RT study's analyser captures, and although `hil.py` refuses to flash
+  during one (exit 3), the job's `cargo build` would still load the CPU first.
+  *First green run 2026-12-08*
+  ([run 47920517783](https://github.com/Akkshar/mega-rtos/actions/runs/47920517783), 1.5 min:
+  35 s of building, then 10–14 s per firmware on the board):
+
+  | Step | Checks | Results |
+  |---|---|---|
+  | `--mode bench` | 3/3 | yield round trip 674 cycles min, 688 avg; mutex lock+unlock 75, semaphore take+give 106 |
+  | `--mode inversion` | 5/5 | `high` waits 22 652 µs behind the semaphore, 2 176 µs behind the mutex (`low` at priority 3) |
+  | `--mode demo` | 9/9 | wake latency 96 µs, `top` lists all six tasks and adds up to 100 % |
+
+  Every number matches the runs by hand. Two Windows problems had to be fixed first; see the
+  setup notes under [Measuring and testing](#measuring-m6-and-testing-m7).
 
 ## After the roadmap: tickless idle
 
@@ -541,6 +554,19 @@ one of the study's analyser captures on 2026-11-29.
 `uv`, and bash (Git Bash on Windows), so run it as the user who installed them rather than as a
 service. Never give `hil.yml` a `pull_request` trigger: in a public repo that would run strangers'
 code on the runner's machine.
+
+Two things broke the Windows runner before its first green run:
+
+- **The wrong bash.** `shell: bash` runs whichever `bash.exe` comes first on the runner's PATH, and
+  on Windows that can be WSL's launcher in `%LOCALAPPDATA%\Microsoft\WindowsApps`, which can't open
+  the Windows path of the step's script. Put Git Bash first: here the runner's logon task starts a
+  small `.cmd` that prepends `C:\Program Files\Git\bin` to PATH and then calls the runner's `run.cmd`.
+- **Tools the runner can't see.** Anything installed from a terminal inside an MSIX-packaged desktop
+  app lands in that app's private copy of AppData (`AppData\Local\Packages\<app>\LocalCache`). It
+  works in that app's terminals and nowhere else. The Arduino CLI's `Arduino15` folder (`avr-gcc`,
+  `avrdude`) was installed that way, so the job failed with "linker `avr-gcc` not found" even though
+  `avr-gcc` was on its PATH, until the folder was copied to the real `%LOCALAPPDATA%\Arduino15`.
+  Install the toolchain from an ordinary terminal.
 
 Clock check: clone boards often run the ATmega2560 from a ceramic resonator, not a crystal. Measure the
 real tick rate against the analyser before you trust any absolute timing.
