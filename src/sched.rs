@@ -201,31 +201,81 @@ extern "C" fn on_tick(sp: u16) -> u16 {
 /// Stores the outgoing SP, picks the next task and returns its SP. Called with
 /// interrupts off, from the yield path or the tick.
 extern "C" fn next_task(sp: u16) -> u16 {
+    #[cfg(feature = "bench-detail")]
+    let t0 = detail::now();
     unsafe {
         SAVED_SP[CURRENT] = sp;
+        #[cfg(feature = "bench-detail")]
+        let p0 = detail::now();
         let next = pick();
+        #[cfg(feature = "bench-detail")]
+        detail::record(&raw mut detail::PICK, p0);
         if next != CURRENT {
             SWITCHES = SWITCHES.wrapping_add(1);
             CURRENT = next;
             probe::show_task(next);
         }
         SLICE_LEFT = SLICE;
+        #[cfg(feature = "bench-detail")]
+        detail::record(&raw mut detail::NEXT_TASK, t0);
         SAVED_SP[CURRENT]
+    }
+}
+
+/// `--features bench-detail`: the shortest `next_task` and `pick` seen so far, in CPU
+/// cycles from Timer3 (which `bench` runs straight off the clock). Each figure includes
+/// one timer read, a few cycles.
+#[cfg(feature = "bench-detail")]
+pub mod detail {
+    use arduino_hal::pac::TC3;
+
+    pub static mut NEXT_TASK: u16 = u16::MAX;
+    pub static mut PICK: u16 = u16::MAX;
+
+    /// Callers run with interrupts off, which the 16-bit read through TEMP needs.
+    #[inline(always)]
+    pub fn now() -> u16 {
+        // SAFETY: a read-only access to the counter `bench::spawn` started.
+        unsafe { TC3::steal() }.tcnt3().read().bits()
+    }
+
+    #[inline(always)]
+    pub unsafe fn record(min: *mut u16, since: u16) {
+        let d = now().wrapping_sub(since);
+        // SAFETY: interrupts are off, so nothing else touches the statics.
+        unsafe {
+            if d < *min {
+                *min = d;
+            }
+        }
     }
 }
 
 /// The highest-priority Ready task. Equal priorities are scanned starting just after
 /// the current task, so they rotate; the current task itself comes last.
+///
+/// The index wraps by hand. The AVR has no divide instruction, and the first version's
+/// `(first + i) % TASKS` became a call to the 32-bit software multiply `__mulsi3` on
+/// every pass: 416 of the 502 cycles `next_task` took with 3 tasks (M6).
 unsafe fn pick() -> usize {
     unsafe {
-        let first = if CURRENT == MAIN { 0 } else { CURRENT + 1 };
+        // MAIN is TASKS, so "MAIN or the last task" both start the scan at 0.
+        let mut t = if CURRENT + 1 >= TASKS { 0 } else { CURRENT + 1 };
         let mut best = IDLE;
+        let mut best_prio = 0;
         let mut found = false;
-        for i in 0..TASKS {
-            let t = (first + i) % TASKS;
-            if STATE[t] == State::Ready && (!found || PRIO[t] > PRIO[best]) {
-                best = t;
-                found = true;
+        for _ in 0..TASKS {
+            if STATE[t] == State::Ready {
+                let prio = PRIO[t];
+                if !found || prio > best_prio {
+                    best = t;
+                    best_prio = prio;
+                    found = true;
+                }
+            }
+            t += 1;
+            if t == TASKS {
+                t = 0;
             }
         }
         best

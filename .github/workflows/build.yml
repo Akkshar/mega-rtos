@@ -22,6 +22,8 @@ jobs:
           mkdir -p target/fw
           cargo build --release
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
+          cargo build --release --features bench-detail
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench-detail.elf
           cargo build --release --features bench
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
           avr-size target/fw/*.elf

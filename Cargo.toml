@@ -12,6 +12,8 @@ bench = false
 [features]
 # Replace the demo tasks with a context-switch benchmark (M6).
 bench = []
+# The benchmark plus Timer3 stamps inside `next_task` and `pick` (adds a few cycles there).
+bench-detail = ["bench"]
 
 [dependencies]
 panic-halt = "1.0.0"

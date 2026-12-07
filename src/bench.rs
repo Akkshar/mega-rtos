@@ -67,6 +67,19 @@ extern "C" fn pinger() -> ! {
             overhead
         )
         .unwrap_infallible();
+        #[cfg(feature = "bench-detail")]
+        {
+            // SAFETY: plain reads; interrupts off so a tick can't update them mid-read.
+            let (next_task, pick) =
+                interrupt::free(|_| unsafe { (sched::detail::NEXT_TASK, sched::detail::PICK) });
+            ufmt::uwriteln!(
+                &mut serial,
+                "bench: next_task min {} cycles, of which pick min {} (each incl. one timer read)",
+                next_task,
+                pick
+            )
+            .unwrap_infallible();
+        }
     }
 }
 

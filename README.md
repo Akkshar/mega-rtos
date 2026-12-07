@@ -79,28 +79,47 @@ Each milestone ends with a number you measured, not just "it works".
   for the UART), and an idle task that executes `sleep` and counts idle ticks for a CPU-load figure.
   State changes and the following yield happen inside one `interrupt::free`: the saved SREG has I
   clear, so a woken task is still inside its critical section. Demo in `src/demo.rs` (see its table).
-  7492 B flash, 1555 B RAM.
+  7456 B flash, 1555 B RAM.
   *Ran on the board 2026-12-07* (`tools/hil.py --mode demo`, 7 s): all 6 checks pass. CPU busy
-  2.6 %, 37 switches/s, the consumer wakes **156 µs** after each give (the same on all 70 events: the
-  higher-priority producer finishes and sleeps first, then one switch), deepest stack 159 of 256 B
-  (`report`).
+  2.5 %, 37 switches/s, the consumer wakes **88 µs** after each give (the same on all 70 events: the
+  higher-priority producer finishes and sleeps first, then one switch; 156 µs before the M6 `pick()`
+  fix), deepest stack 173 of 256 B (`report`; its high-water mark depends on where a tick happens to
+  interrupt it, so it varies by a few dozen bytes between runs).
 - [ ] **M6: measure and write up.** Context-switch time (cycles), ISR entry latency, tick jitter,
   cooperative vs preemptive. Put the numbers and analyser screenshots in this README.
-  *Tools*: `--features bench` (switch cost in cycles via Timer3), D11 driven by Timer1 hardware
-  for ISR latency, `tools/la.py` and `tools/hil.py` (see below). *Measured 2026-12-07*:
+  *Tools*: `--features bench` (switch cost in cycles via Timer3), `--features bench-detail` (also
+  stamps Timer3 inside `next_task` and `pick`), D11 driven by Timer1 hardware for ISR latency,
+  `tools/la.py` and `tools/hil.py` (see below). *Measured 2026-12-07*:
 
   | What | Result |
   |---|---|
-  | Context switch: one `yield_now()` round trip (two switches plus the other task's loop), Timer3 cycle counter, 62 000 rounds | min **1 464** cycles, avg 1 500, max 1 844 → about **730 cycles = 45.7 µs per switch** at 16 MHz |
-  | A tick interrupt landing inside a round | about 380 cycles extra (the max) |
+  | Context switch: one `yield_now()` round trip (two switches plus the other task's loop), Timer3 cycle counter, 70 000 rounds | min **802** cycles, avg 823 → about **400 cycles = 25.1 µs per switch** at 16 MHz (first version: 1 464 cycles, 730 per switch, 45.7 µs; see below) |
+  | A tick interrupt landing inside a round | about 380 cycles extra (the max, 1 184) |
   | ISR latency: D11 compare-match edge → D22 toggled in the handler | min 9.5, median **10.0**, max 10.25 µs (about 150–163 cycles at 15.87 MHz) |
   | Tick jitter | D11 (hardware): within one 0.25 µs sample; D22 (ISR): 0.75 µs peak to peak |
   | Task timeline, 2 s on D23–D25 | idle 97.0 %; `report` 2 runs, `blink` 8, `consumer` 20, `producer` 20; 37.5 switches/s |
 
   The handler's toggle comes after `preempt` saves the whole 38-byte frame, which is about 77 of the
-  ~160 latency cycles. **Still to do:** a breakdown of the 730-cycle switch (the frame save and
-  restore is roughly 150; `pick()` calls the 32-bit software multiply `__mulsi3` on every pass of its
-  loop, for `% TASKS`), cooperative vs preemptive, and analyser screenshots.
+  ~160 latency cycles.
+
+  **Where the switch time went.** The assembly part of a switch is fixed: `call` 5 cycles (the
+  2560's PC is 3 bytes), save 77, `call`/`ret` into `next_task` 10, restore 75, `ret` 5: **172 cycles**.
+  Everything else was `next_task`, and `bench-detail` showed it took 502 cycles, **416 of them in
+  `pick()`**, which only scans 3 tasks. The AVR has no divide instruction, and `(first + i) % TASKS`
+  compiled to a call to the 32-bit software multiply `__mulsi3` on every pass. Wrapping the index by
+  hand instead:
+
+  | | first version | index wrapped by hand |
+  |---|---|---|
+  | `pick()` (with the timer stamps) | 416 cycles | 135 |
+  | `next_task` (with the timer stamps) | 502 | 215 |
+  | round trip, plain `bench` | 1 464 | **802** |
+  | per switch | 730 cycles, 45.7 µs | **≈ 400 cycles, 25.1 µs** |
+  | demo: wake after a semaphore give | 156 µs | 88 µs |
+
+  What's left in `next_task`: 16-bit index arithmetic and bounds checks in `pick`, and ten
+  callee-saved registers it pushes and pops although the switch has just saved every register.
+  **Still to do:** cooperative vs preemptive, and analyser screenshots.
 - [ ] **M7: hardware-in-the-loop CI.** The Mega lives on the Pi; a self-hosted runner flashes it
   on every push and checks serial output plus analyser timings.
   *Workflows ready*: `.github/workflows/build.yml` (GitHub-hosted: both builds + tool tests) and
@@ -122,6 +141,7 @@ moves on the Pi's header. The Mega shares ground with the analyser through the l
 # Firmware images (demo, and the context-switch benchmark)
 cargo build --release && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
 cargo build --release --features bench && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
+cargo build --release --features bench-detail   # bench plus next_task/pick timings (a few cycles slower)
 
 # Flash, read the serial output, check the numbers, print JSON (exit 0 = pass)
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-demo.elf --mode demo
