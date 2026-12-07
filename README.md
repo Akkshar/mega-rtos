@@ -400,6 +400,92 @@ here the bench builds leave them out.
 their shares add up to 100 ± 1 %. With `ticks/s <= 100` that makes 9 checks, all passing on the
 board: busy 0.47 %, deepest stack `shell` at 224 of 320 B, worst wake after a give 100 µs.
 
+## After the UART: priority inheritance
+
+The demo's serial lock was a semaphore with count 1. That works as a lock, but a semaphore has no
+owner, so when a high-priority task waits for it, the scheduler can't tell which task is holding
+it up, and can't help. `sched::Mutex` is a lock with an owner and priority inheritance.
+`SERIAL_LOCK` uses it now, and `--features inversion` shows the difference on the board.
+
+### The problem: priority inversion
+
+Three tasks share one lock (`src/inversion.rs`):
+
+| task | prio | every 100 ms, from the start of the period t0 |
+|---|---|---|
+| `low` | 1 | at t0: takes the lock, 3 ms of work, releases it |
+| `medium` | 2 | at t0 + 2 ms: 20 ms of work, no lock |
+| `high` | 3 | at t0 + 1 ms: takes the lock, 0.2 ms of work, releases it |
+
+"Work" is a 4-cycle `sbiw`/`brne` loop, so it burns CPU time and a preempted task takes longer to
+finish (waiting for the clock wouldn't show that). `high` always arrives while `low` holds the
+lock. Rounds alternate between a semaphore and a mutex as the lock, so one run shows both:
+
+| `high`'s wait for the lock | firmware (`tick::stamp`) | analyser: `high` asks → `high` runs again | what ran in between (analyser) |
+|---|---|---|---|
+| semaphore | 22 652 µs | 22 836 µs | `medium` 20 631 µs, `low` 2 169 µs |
+| **mutex** | **2 176 µs** | **2 198 µs** | `low` 2 159 µs only |
+
+Every round is the same to within one 4 µs timer step (20 rounds of each). The firmware counts in
+the Mega's clock, which runs 0.8 % slow: 22 652 µs × 16 / 15.872 = 22 836 µs, as the analyser saw.
+
+With the semaphore, `medium`'s 20 ms lands in the middle of `high`'s wait: `medium` outranks
+`low`, and nothing tells the scheduler that `low` is holding up `high`. That is priority
+inversion, and nothing bounds it: `high` waits as long as `medium` has work, and with several
+medium-priority tasks, for all of them. It kept resetting the Mars Pathfinder lander in 1997, and
+the fix was turning on priority inheritance for one VxWorks mutex. With the mutex here, `high`'s
+wait raises `low` to priority 3, so `medium` can't preempt it when it wakes at t0 + 2 ms. `low`
+finishes its 3 ms and hands the lock over: `high` waits only for `low`'s critical section, and
+`medium` runs after `high`.
+
+### How the mutex works
+
+- A task's priority is now two numbers: `BASE_PRIO`, as spawned, and `PRIO`, the one the scheduler
+  uses. They differ only while the task holds a mutex that a higher-priority task waits for.
+- `lock()` on a free mutex records the owner and returns. On a held one, it lends the caller's
+  priority to the owner (`lend`), and on down the chain: if the owner is itself waiting for another
+  mutex, that mutex's owner is raised too. The walk stops at the first owner that is already high
+  enough, because every owner further down was raised when its own waiter blocked. That also ends
+  it around a deadlock cycle instead of looping.
+- `unlock()` hands the lock straight to the highest-priority waiter and makes it Ready. The waiter
+  doesn't have to try again, and a lower-priority task that happens to run first can't take the
+  lock in between. The caller drops back to its base priority, or to the highest priority still
+  waiting for another mutex it holds: with nested locks it may still be holding someone up.
+- Only the owner may unlock, and locking a mutex you already hold would wait forever. Both are
+  `assert!`s.
+
+FreeRTOS's mutexes inherit too, with two simplifications: only the direct owner is raised, and a
+task keeps its boost until it has released every mutex it holds. With at most 6 tasks, the exact
+versions cost one pass over 6 entries.
+
+### What it costs
+
+Uncontended, from the `bench` build's cycle counter (minimum over 1 000 rounds):
+
+| | cycles |
+|---|---|
+| semaphore take + give | 106 |
+| mutex lock + unlock, first version | 154 |
+| **mutex lock + unlock, with a waiter count** | **75** |
+
+The first `unlock` always scanned every task for waiters. A one-byte waiter count per mutex skips
+that when nobody waits, which is safe: unlocking can't change any priority then, because any boost
+the owner has comes from waiters on its other mutexes, who still wait. The uncontended mutex is now
+cheaper than the semaphore, whose `give` still scans every task in `wake` (it could take the same
+shortcut).
+
+Contended, `high` runs for 36–39 µs between its two picks: it asks, finds the lock taken, lends its
+priority and blocks. In the demo, with `SERIAL_LOCK` as a mutex, all 9 hil checks still pass and
+the wake after a semaphore give is 96 µs. The bench round trip (674 cycles min) and
+`bench-preempt` (29.33 µs) are unchanged. Demo 15 360 B flash / 2 660 B RAM (+484 / +20 B); the
+inversion build is 9 178 / 1 670 B.
+
+`hil.py --mode inversion` checks that the semaphore rounds still show the inversion (`high` waits
+at least 15 ms, so the scenario does what it should), that the mutex rounds don't (at most 3 ms),
+and that `low` reports running at priority 3 under the mutex and 1 under the semaphore.
+`la.py analyze --inversion` gives the analyser's view of every round. CI builds the inversion
+firmware on every push, and `hil.yml` runs it on the board before the demo.
+
 ## Measuring (M6) and testing (M7)
 
 | Analyser channel (silkscreen) | Mega pin | Signal |
@@ -418,6 +504,7 @@ cargo build --release && cp target/avr-none/release/mega-rtos.elf target/fw/mega
 cargo build --release --features bench && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
 cargo build --release --features bench-detail   # bench plus next_task/pick timings (a few cycles slower)
 cargo build --release --features bench-preempt && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-preempt.elf
+cargo build --release --features inversion && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
 
 # Flash the demo and open the serial console at 57600 baud: t = top, h = help
 cargo run --release
@@ -426,6 +513,7 @@ cargo run --release
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-demo.elf --mode demo
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt  # banner only
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
 
 # Logic analyser: 2 s at 4 MHz, then tick jitter, real clock, ISR latency, task timeline,
 # awake time, wake-ups/s and the gaps between tick interrupts (tickless idle stretches them)
@@ -435,6 +523,9 @@ python tools/la.py analyze target/la/demo.vcd
 # 12 MHz works for short captures (0.083 us per sample, about 1.3 CPU cycles).
 python tools/la.py capture --out target/la/preempt.vcd --seconds 0.5 --rate 12m
 python tools/la.py analyze --preempt target/la/preempt.vcd
+# With the inversion build on the board: high's wait for the lock in every round, and what ran meanwhile
+python tools/la.py capture --out target/la/inversion.vcd
+python tools/la.py analyze --inversion target/la/inversion.vcd
 
 # Offline tests for the tools (also run in CI)
 python -m unittest discover -s tools -p "test_*.py"

@@ -16,6 +16,9 @@ bench = []
 bench-detail = ["bench"]
 # Preemptive switches instead: two tasks that never yield, timed on the logic analyser.
 bench-preempt = ["bench"]
+# Replace the demo with a priority-inversion scenario: three tasks share a lock, in rounds
+# that alternate between a semaphore (no inheritance) and a mutex (inheritance).
+inversion = []
 
 [dependencies]
 panic-halt = "1.0.0"

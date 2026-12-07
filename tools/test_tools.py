@@ -34,6 +34,12 @@ bench: yield round trip min 412 avg 455 max 1830 cycles over 1000 rounds (timer 
 bench: yield round trip min 410 avg 452 max 1824 cycles over 1000 rounds (timer read 14 cycles)
 """
 
+INVERSION_LOG = """\
+mega-rtos inversion: 4 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+inversion: semaphore wait 22652-22652 us (low at prio 1), mutex wait 2176-2176 us (low at prio 3), 5 rounds each
+inversion: semaphore wait 22648-22656 us (low at prio 1), mutex wait 2172-2180 us (low at prio 3), 5 rounds each
+"""
+
 
 def synthetic_vcd(path: Path):
     """2 ms tick halves toggling D5 (hardware) with D1 (ISR) 6 us later, and the task ID
@@ -86,6 +92,36 @@ def synthetic_preempt_vcd(path: Path):
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+def synthetic_inversion_vcd(path: Path):
+    """The inversion build's task IDs on D2-D4, 100 ms rounds. Every round low (1) runs
+    from t0, high (3) shows for 10 us at t0 + 1 ms (asks, blocks), and then:
+    even rounds (semaphore): low until t0 + 2 ms, medium (2) for 20 ms, low 1 ms more,
+    high from t0 + 23 ms; odd rounds (mutex): low until t0 + 3 ms, high from then, and
+    medium for 20 ms after high. Idle (0) in between."""
+    lines = ["$timescale 1 us $end", "$scope module logic $end"]
+    lines += [f"$var wire 1 {sym} {name} $end" for name, sym in zip(["D2", "D3", "D4"], "#$%")]
+    lines += ["$upscope $end", "$enddefinitions $end", "#0 0# 0$ 0%"]
+
+    def task(t, n):
+        lines.append(f"#{t} {n & 1}# {n >> 1 & 1}$ {n >> 2 & 1}%")
+
+    for r in range(10):
+        t0 = 1000 + r * 100_000
+        task(t0, 1)
+        task(t0 + 1000, 3)
+        task(t0 + 1010, 1)
+        if r % 2 == 0:
+            task(t0 + 2000, 2)
+            task(t0 + 22_000, 1)
+            task(t0 + 23_000, 3)
+            task(t0 + 23_200, 0)
+        else:
+            task(t0 + 3000, 3)
+            task(t0 + 3200, 2)
+            task(t0 + 23_200, 0)
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
 class TestHilParsers(unittest.TestCase):
     def test_demo(self):
         metrics, checks = hil.check_demo(DEMO_LOG.splitlines(), max_latency_us=1000, max_busy=20)
@@ -127,6 +163,26 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["round_trip_cycles_min"], 410)
         self.assertEqual(metrics["per_switch_us_min"], 12.81)
         self.assertTrue(all(checks.values()), checks)
+
+    def test_bench_lock_costs(self):
+        log = BENCH_LOG + "bench: uncontended semaphore take+give min 120, mutex lock+unlock min 130 cycles over 1000 rounds\n"
+        metrics, _ = hil.check_bench(log.splitlines(), max_round_trip=2000)
+        self.assertEqual(metrics["semaphore_take_give_cycles_min"], 120)
+        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 130)
+
+    def test_inversion(self):
+        metrics, checks = hil.check_inversion(INVERSION_LOG.splitlines(), max_mutex_wait_us=3000, min_semaphore_wait_us=15000)
+        self.assertEqual(metrics["semaphore_wait_us"], [22648, 22656])
+        self.assertEqual(metrics["mutex_wait_us"], [2172, 2180])
+        self.assertTrue(all(checks.values()), checks)
+
+    def test_inversion_fails_without_inheritance(self):
+        # A mutex that didn't lend its priority would wait as long as the semaphore.
+        log = INVERSION_LOG.replace("mutex wait 2172-2180 us (low at prio 3)", "mutex wait 22650-22650 us (low at prio 1)")
+        _, checks = hil.check_inversion(log.splitlines(), max_mutex_wait_us=3000, min_semaphore_wait_us=15000)
+        self.assertFalse(checks["mutex: high waits <= 3000 us"])
+        self.assertFalse(checks["low runs at 3 under the mutex, at 1 under the semaphore"])
+        self.assertTrue(checks["semaphore: high waits >= 15000 us (inversion)"])
 
     def test_preempt(self):
         _, checks = hil.check_preempt(["mega-rtos bench-preempt: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)"])
@@ -173,6 +229,20 @@ class TestVcdAnalysis(unittest.TestCase):
         self.assertAlmostEqual(r["isr_latency_us"]["median"], 10.0, places=3)
         # The timeline ignores D4 and sees only tasks 1 and 2 taking turns.
         self.assertEqual(sorted(r["tasks"]), ["1", "2"])
+
+    def test_inversion(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "i.vcd"
+            synthetic_inversion_vcd(path)
+            r = la.analyze(path, inversion=True)
+        w = r["lock_waits"]
+        self.assertEqual(w["medium ran"]["rounds"], 5)
+        self.assertAlmostEqual(w["medium ran"]["wait_us"]["median"], 22_000.0, places=3)
+        self.assertAlmostEqual(w["medium ran"]["ran_us_median"]["2"], 20_000.0, places=3)
+        # The last round's acquisition is the last pick of high, so all 5 mutex rounds pair up.
+        self.assertEqual(w["medium kept out"]["rounds"], 5)
+        self.assertAlmostEqual(w["medium kept out"]["wait_us"]["median"], 2000.0, places=3)
+        self.assertNotIn("2", w["medium kept out"]["ran_us_median"])
 
 
 class TestGuard(unittest.TestCase):

@@ -3,10 +3,11 @@
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-demo.elf --mode demo
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt
+    uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
 
 Prints a JSON summary of the parsed metrics and exits 0 if every check passes,
 1 if one fails, 2 if flashing or the serial port failed, 3 if guard.py refused.
-The line formats come from src/demo.rs and src/bench.rs.
+The line formats come from src/demo.rs, src/bench.rs and src/inversion.rs.
 """
 
 import argparse
@@ -33,6 +34,11 @@ TOP = re.compile(r"top: t=(\d+) ms, CPU over the last (\d+) ms")
 TOP_ROW = re.compile(r"^\s+(\d) (\w+)\s+(\d+) (\w+)\s+(\d+)\.(\d\d)\s+(\d+) B$")
 EVENT = re.compile(r"event (\d+): woke (\d+) us after give \(worst (\d+) us\)")
 BENCH = re.compile(r"bench: yield round trip min (\d+) avg (\d+) max (\d+) cycles")
+LOCKS = re.compile(r"bench: uncontended semaphore take\+give min (\d+), mutex lock\+unlock min (\d+) cycles")
+INVERSION = re.compile(
+    r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
+    r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
+)
 
 
 def find_avrdude():
@@ -151,6 +157,7 @@ def check_demo(lines, max_latency_us, max_busy, max_ticks=100):
 
 def check_bench(lines, max_round_trip):
     rows = [m for m in map(BENCH.search, lines) if m]
+    locks = [m for m in map(LOCKS.search, lines) if m]
     mins = [int(m[1]) for m in rows]
     metrics = {
         "rounds_reported": len(rows),
@@ -158,6 +165,9 @@ def check_bench(lines, max_round_trip):
         "round_trip_cycles_avg": [int(m[2]) for m in rows],
         "round_trip_cycles_max": [int(m[3]) for m in rows],
         "per_switch_us_min": round(min(mins) / 2 / 16, 2) if mins else None,
+        # Uncontended lock costs, when the build prints them (plain `bench` only).
+        "semaphore_take_give_cycles_min": min((int(m[1]) for m in locks), default=None),
+        "mutex_lock_unlock_cycles_min": min((int(m[2]) for m in locks), default=None),
     }
     checks = {
         "banner": any("mega-rtos bench" in l for l in lines),
@@ -173,18 +183,47 @@ def check_preempt(lines):
     return {}, {"banner": any("mega-rtos bench-preempt" in l for l in lines)}
 
 
+def check_inversion(lines, max_mutex_wait_us, min_semaphore_wait_us):
+    """The inversion build alternates a semaphore and a mutex as the lock between low,
+    medium and high (src/inversion.rs). With the semaphore, medium's 20 ms run lands in
+    high's wait; with the mutex, low inherits high's priority and the wait is about 2 ms."""
+    rows = [m for m in map(INVERSION.search, lines) if m]
+    metrics = {
+        "lines": len(rows),
+        "semaphore_wait_us": [min((int(m[1]) for m in rows), default=None), max((int(m[2]) for m in rows), default=None)],
+        "mutex_wait_us": [min((int(m[4]) for m in rows), default=None), max((int(m[5]) for m in rows), default=None)],
+        "low_prio_semaphore": sorted({int(m[3]) for m in rows}),
+        "low_prio_mutex": sorted({int(m[6]) for m in rows}),
+    }
+    checks = {
+        "banner": any("mega-rtos inversion" in l for l in lines),
+        "at least 2 inversion lines": len(rows) >= 2,
+        # Without inheritance medium's 20 ms lands in high's wait. If it doesn't, the
+        # scenario isn't showing what it is meant to.
+        f"semaphore: high waits >= {min_semaphore_wait_us} us (inversion)": bool(rows)
+        and metrics["semaphore_wait_us"][0] >= min_semaphore_wait_us,
+        f"mutex: high waits <= {max_mutex_wait_us} us": bool(rows)
+        and metrics["mutex_wait_us"][1] <= max_mutex_wait_us,
+        "low runs at 3 under the mutex, at 1 under the semaphore": metrics["low_prio_mutex"] == [3]
+        and metrics["low_prio_semaphore"] == [1],
+    }
+    return metrics, checks
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default=os.environ.get("MEGA_PORT", "COM3"))
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
-    ap.add_argument("--mode", choices=["demo", "bench", "preempt"], required=True)
+    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion"], required=True)
     ap.add_argument("--seconds", type=float, default=6)
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--max-latency-us", type=int, default=1000)
     ap.add_argument("--max-busy", type=float, default=20.0)
     ap.add_argument("--max-ticks", type=int, default=100, help="demo: tick interrupts per second")
     ap.add_argument("--max-round-trip", type=int, default=2000)
+    ap.add_argument("--max-mutex-wait-us", type=int, default=3000, help="inversion: high's wait under the mutex")
+    ap.add_argument("--min-semaphore-wait-us", type=int, default=15000, help="inversion: high's wait under the semaphore")
     ap.add_argument("--log", help="also write the raw serial lines here")
     ap.add_argument("--force", action="store_true", help="skip the PREEMPT_RT busy check")
     args = ap.parse_args()
@@ -200,6 +239,8 @@ def main():
         metrics, checks = check_demo(lines, args.max_latency_us, args.max_busy, args.max_ticks)
     elif args.mode == "bench":
         metrics, checks = check_bench(lines, args.max_round_trip)
+    elif args.mode == "inversion":
+        metrics, checks = check_inversion(lines, args.max_mutex_wait_us, args.min_semaphore_wait_us)
     else:
         metrics, checks = check_preempt(lines)
 

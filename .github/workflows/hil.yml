@@ -31,6 +31,8 @@ jobs:
           mkdir -p target/fw target/hil
           cargo build --release --features bench
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
+          cargo build --release --features inversion
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
           cargo build --release
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
 
@@ -39,6 +41,12 @@ jobs:
           uv run --no-project --with pyserial python tools/hil.py
           --elf target/fw/mega-rtos-bench.elf --mode bench
           --log target/hil/bench.log > target/hil/bench.json
+
+      - name: Priority inversion, semaphore vs mutex, on the board
+        run: >
+          uv run --no-project --with pyserial python tools/hil.py
+          --elf target/fw/mega-rtos-inversion.elf --mode inversion
+          --log target/hil/inversion.log > target/hil/inversion.json
 
       # The demo runs last, so it's what stays on the board afterwards.
       - name: Demo checks on the board

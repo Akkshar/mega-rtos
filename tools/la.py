@@ -16,6 +16,7 @@ analyser through the laptop's USB.
     python tools/la.py capture --out target/la/demo.vcd     # 2 s at 4 MHz via sigrok-cli
     python tools/la.py analyze target/la/demo.vcd           # prints JSON
     python tools/la.py analyze --preempt target/la/preempt.vcd   # the bench-preempt build
+    python tools/la.py analyze --inversion target/la/inv.vcd     # the inversion build
 
 What it reports:
 - tick period and jitter, from D1 (software) and D5 (hardware) edge spacing. With
@@ -31,6 +32,11 @@ What it reports:
   by the running task itself and the ID uses only D2–D3): for every tick that switches
   tasks, the delay from the D5 edge to the ID change (the scheduler has chosen) and to
   the D4 edge (the next task's code is running)
+- with --inversion (firmware built with `--features inversion`): every round, high
+  (ID 3) is chosen when it wakes and asks for the lock, blocks, and is chosen again
+  once it holds it. The wait between the two, and which tasks ran during it, split
+  into rounds where medium (ID 2) got in (priority inversion) and rounds where it
+  didn't (low inherited high's priority)
 """
 
 import argparse
@@ -172,7 +178,42 @@ def summary_us(values):
     }
 
 
-def analyze(path: Path, preempt=False):
+def lock_waits(timeline, high=3, medium=2, new_round_s=0.05):
+    """From a task timeline [(time, id), ...] of the inversion build: for each round,
+    the time from high being chosen to ask for the lock to high being chosen again (it
+    holds the lock), and how long each task ran in between. A choice of high counts as
+    a new request when the previous request was at least `new_round_s` earlier (rounds
+    are 100 ms apart); the next choice of high after it is the acquisition."""
+    picks = [i for i, (_, task) in enumerate(timeline) if task == high]
+    pairs, last_request = [], None
+    for n, i in enumerate(picks):
+        t = timeline[i][0]
+        if (last_request is None or t - last_request >= new_round_s) and n + 1 < len(picks):
+            pairs.append((i, picks[n + 1]))
+            last_request = t
+    groups = {"medium ran": [], "medium kept out": []}
+    for req, acq in pairs:
+        ran = {}
+        for (t, task), (t_next, _) in zip(timeline[req:acq], timeline[req + 1:acq + 1]):
+            ran[task] = ran.get(task, 0) + t_next - t
+        key = "medium ran" if ran.get(medium, 0) > 0 else "medium kept out"
+        groups[key].append((timeline[acq][0] - timeline[req][0], ran))
+    out = {}
+    for key, rounds in groups.items():
+        if rounds:
+            tasks = sorted({task for _, ran in rounds for task in ran})
+            out[key] = {
+                "rounds": len(rounds),
+                "wait_us": summary_us([w for w, _ in rounds]),
+                "ran_us_median": {
+                    str(task): round(statistics.median(r.get(task, 0) for _, r in rounds) * 1e6, 2)
+                    for task in tasks
+                },
+            }
+    return out
+
+
+def analyze(path: Path, preempt=False, inversion=False):
     edges = parse_vcd(path)
     hw = transitions(edges.get(HW, []))
     sw = transitions(edges.get("D1", []))
@@ -253,6 +294,8 @@ def analyze(path: Path, preempt=False):
             for task in sorted(share)
         }
         result["switches_per_s"] = round((len(timeline) - 1) / total, 1)
+        if inversion:
+            result["lock_waits"] = lock_waits(timeline)
     return result
 
 
@@ -267,6 +310,7 @@ def main():
     a = sub.add_parser("analyze")
     a.add_argument("vcd", type=Path)
     a.add_argument("--preempt", action="store_true", help="capture of the bench-preempt build")
+    a.add_argument("--inversion", action="store_true", help="capture of the inversion build")
     args = ap.parse_args()
 
     if args.cmd == "capture":
@@ -274,7 +318,7 @@ def main():
         capture(args.out, args.seconds, args.rate)
         print(f"captured {args.out}")
     else:
-        print(json.dumps(analyze(args.vcd, args.preempt), indent=2))
+        print(json.dumps(analyze(args.vcd, args.preempt, args.inversion), indent=2))
 
 
 if __name__ == "__main__":

@@ -31,6 +31,8 @@ jobs:
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-preempt.elf
           cargo build --release --features bench
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
+          cargo build --release --features inversion
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
           avr-size target/fw/*.elf
 
       - name: Tool tests

@@ -1,9 +1,15 @@
-//! M5: a preemptive fixed-priority scheduler with sleep, semaphores and an idle task.
+//! M5: a preemptive fixed-priority scheduler with sleep, semaphores, mutexes and an idle
+//! task.
 //!
-//! Every task is Ready, Sleeping (until a tick count) or Blocked (on a semaphore). The
-//! scheduler always runs the highest-priority Ready task; tasks of equal priority take
-//! turns, `SLICE` ticks each. The idle task has priority 0 and never blocks, so there
-//! is always something to run, and it puts the CPU to sleep until the next interrupt.
+//! Every task is Ready, Sleeping (until a tick count) or Blocked (on a semaphore, a
+//! mutex or another wait channel). The scheduler always runs the highest-priority Ready
+//! task; tasks of equal priority take turns, `SLICE` ticks each. The idle task has
+//! priority 0 and never blocks, so there is always something to run, and it puts the
+//! CPU to sleep until the next interrupt.
+//!
+//! A task's priority is the one it was spawned with, except while a higher-priority
+//! task waits for a `Mutex` it holds: then it runs at the waiter's priority (priority
+//! inheritance, see `Mutex`).
 //!
 //! A switch pushes the outgoing task's entire CPU state onto its own stack, stores the
 //! stack pointer, loads the next task's stack pointer and pops *its* state back. Since
@@ -51,8 +57,15 @@ use core::ptr::{addr_of, null};
 pub const STACK_SIZE: usize = 320;
 pub type Stack = [u8; STACK_SIZE];
 
-/// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair.
-pub const TASKS: usize = if cfg!(feature = "bench") { 3 } else { 6 };
+/// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, and the
+/// `inversion` build idle plus low, medium and high.
+pub const TASKS: usize = if cfg!(feature = "bench") {
+    3
+} else if cfg!(feature = "inversion") {
+    4
+} else {
+    6
+};
 /// Task 0 must be `idle`, spawned at priority 0.
 pub const IDLE: usize = 0;
 /// Ticks a task may run before an equal-priority task gets a turn.
@@ -74,7 +87,13 @@ static mut STACKS: [Stack; TASKS] = [[0; STACK_SIZE]; TASKS];
 // (the tick ISR, the yield path, and the critical sections below).
 static mut SAVED_SP: [u16; TASKS + 1] = [0; TASKS + 1];
 static mut BASE: [*const u8; TASKS] = [null(); TASKS];
+/// The priority each task runs at: its own (BASE_PRIO), or higher while it holds a
+/// `Mutex` a higher-priority task is waiting for.
 static mut PRIO: [u8; TASKS] = [0; TASKS];
+static mut BASE_PRIO: [u8; TASKS] = [0; TASKS];
+/// The mutex each task is blocked on, or null. `Mutex::lock` follows these from owner to
+/// owner to pass a priority boost down a chain of locks.
+static mut WANTS: [*const Mutex; TASKS] = [null(); TASKS];
 static mut STATE: [State; TASKS] = [State::Ready; TASKS];
 static mut WAKE_AT: [u32; TASKS] = [0; TASKS];
 /// What each Blocked task waits for: any address works as a wait channel (a semaphore,
@@ -163,6 +182,7 @@ pub unsafe fn spawn(id: usize, prio: u8, entry: extern "C" fn() -> !) {
         SAVED_SP[id] = top.sub(FRAME) as u16;
         BASE[id] = base;
         PRIO[id] = prio;
+        BASE_PRIO[id] = prio;
         STATE[id] = State::Ready;
     }
 }
@@ -424,7 +444,8 @@ pub extern "C" fn idle() -> ! {
 
 /// A counting semaphore. `take` blocks while the count is 0; `give` increments it and
 /// wakes the tasks waiting on it, switching at once if one outranks the caller.
-/// With an initial count of 1 it works as a lock.
+/// For signalling between tasks. With an initial count of 1 it works as a lock, but one
+/// without an owner (any task may `give`), so it can't lend priorities: use `Mutex`.
 pub struct Semaphore {
     count: UnsafeCell<u8>,
 }
@@ -457,6 +478,135 @@ impl Semaphore {
             core::hint::assert_unchecked(CURRENT < TASKS);
             if wake(self.chan(), PRIO[CURRENT]) {
                 yield_now();
+            }
+        });
+    }
+}
+
+/// A lock with an owner and priority inheritance.
+///
+/// Without inheritance, a lock can make the most important task wait for an unrelated
+/// one (priority inversion): low takes the lock, high wants it and waits, and then any
+/// medium-priority task that becomes Ready preempts low. high now waits for medium too,
+/// for as long as medium runs. With inheritance, low runs at high's priority while high
+/// waits, so medium can't get in between, and high waits only for low's critical
+/// section. `--features inversion` runs exactly that case both ways.
+///
+/// - The boost follows chains: if the owner is itself waiting for another mutex, that
+///   mutex's owner is raised too, and so on.
+/// - `unlock` hands the lock straight to the highest-priority waiter (the lowest task
+///   id among equals), so a lower-priority task can't take it in between. The caller
+///   drops back to its own priority, or to the highest priority still waiting for
+///   another mutex it holds.
+/// - Only the owner may unlock, and locking a mutex you already hold would wait for
+///   itself forever; both are checked.
+///
+/// FreeRTOS's mutexes inherit too, with two simplifications: the boost goes only to
+/// the direct owner, and a task keeps it until it has released every mutex it holds.
+pub struct Mutex {
+    /// The owning task's id, or NONE.
+    owner: UnsafeCell<usize>,
+    /// How many tasks are blocked on it. With none, `unlock` has nothing to hand over
+    /// and no priority to give back, and skips its scan over the tasks.
+    waiters: UnsafeCell<u8>,
+}
+
+// SAFETY: both fields are only touched inside interrupt::free.
+unsafe impl Sync for Mutex {}
+
+impl Mutex {
+    pub const fn new() -> Self {
+        Mutex { owner: UnsafeCell::new(NONE), waiters: UnsafeCell::new(0) }
+    }
+
+    fn chan(&self) -> *const () {
+        self as *const Self as *const ()
+    }
+
+    pub fn lock(&self) {
+        interrupt::free(|_| unsafe {
+            // SAFETY: only tasks lock, so CURRENT is a task id.
+            core::hint::assert_unchecked(CURRENT < TASKS);
+            let me = CURRENT;
+            let owner = *self.owner.get();
+            if owner == NONE {
+                *self.owner.get() = me;
+                return;
+            }
+            assert!(owner != me, "locking a mutex this task already holds");
+            self.lend(PRIO[me]);
+            *self.waiters.get() += 1;
+            WANTS[me] = self;
+            // `unlock` makes us the owner and clears WANTS before it wakes us.
+            block_on(self.chan());
+        });
+    }
+
+    /// Raises this mutex's owner to `prio`, then the owner of the mutex *that* task is
+    /// waiting for, and so on down the chain. It stops at the first owner already at
+    /// `prio` or above: every owner further down is at least as high, because each one
+    /// was raised to its waiter's priority when that waiter blocked. So the walk ends,
+    /// even around a deadlock cycle, with every task raised at most once.
+    unsafe fn lend(&self, prio: u8) {
+        unsafe {
+            let mut m: *const Mutex = self;
+            loop {
+                let owner = *(*m).owner.get();
+                // SAFETY: a mutex someone waits for has an owner, a task id.
+                core::hint::assert_unchecked(owner < TASKS);
+                if PRIO[owner] >= prio {
+                    return;
+                }
+                PRIO[owner] = prio;
+                m = WANTS[owner];
+                if m.is_null() {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn unlock(&self) {
+        interrupt::free(|_| unsafe {
+            // SAFETY: only tasks unlock, so CURRENT is a task id.
+            core::hint::assert_unchecked(CURRENT < TASKS);
+            let me = CURRENT;
+            assert!(*self.owner.get() == me, "unlocking a mutex this task doesn't hold");
+            // Nobody waiting: nobody to hand over to, and no priority to give back. Any
+            // boost we have comes from waiters on our other mutexes, who still wait.
+            if *self.waiters.get() == 0 {
+                *self.owner.get() = NONE;
+                return;
+            }
+            // One pass over the tasks finds both the next owner (the highest-priority
+            // waiter for this mutex) and the priority we keep: our own, or that of a
+            // task still waiting for another mutex we hold.
+            let (mut next, mut next_prio) = (NONE, 0);
+            let mut keep = BASE_PRIO[me];
+            for t in 0..TASKS {
+                let m = WANTS[t];
+                if m.is_null() {
+                    continue;
+                }
+                if m == self as *const Mutex {
+                    if PRIO[t] > next_prio {
+                        (next, next_prio) = (t, PRIO[t]);
+                    }
+                } else if *(*m).owner.get() == me && PRIO[t] > keep {
+                    keep = PRIO[t];
+                }
+            }
+            PRIO[me] = keep;
+            *self.owner.get() = next;
+            if next != NONE {
+                core::hint::assert_unchecked(next < TASKS);
+                *self.waiters.get() -= 1;
+                WANTS[next] = null();
+                WAITING_ON[next] = null();
+                STATE[next] = State::Ready;
+                if next_prio > keep {
+                    yield_now();
+                }
             }
         });
     }

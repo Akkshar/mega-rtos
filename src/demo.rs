@@ -11,8 +11,8 @@
 //! | 5  | shell    | 2    | waits for a key: `t` prints `top`, `h` the help        |
 //!
 //! `report`, `consumer` and `shell` all print, so the UART sits behind SERIAL_LOCK, a
-//! semaphore with count 1. The line formats are parsed by `tools/hil.py`; keep them in
-//! sync.
+//! mutex: while `consumer` or `shell` (priority 2) waits for it, `report` (priority 1)
+//! runs at priority 2. The line formats are parsed by `tools/hil.py`; keep them in sync.
 
 use crate::sched::{self, Semaphore, State, TASKS};
 use crate::{led::Led, tick, uart, uart::Uart0};
@@ -26,7 +26,7 @@ const NAMES: [&str; TASKS] = ["idle", "report", "blink", "consumer", "producer",
 // `blink` takes the LED once; the UART stays here, shared through SERIAL_LOCK.
 static mut LED: Option<Led> = None;
 static mut SERIAL: Option<Uart0> = None;
-static SERIAL_LOCK: Semaphore = Semaphore::new(1);
+static SERIAL_LOCK: sched::Mutex = sched::Mutex::new();
 
 /// Given by `producer`, taken by `consumer`.
 static SIGNAL: Semaphore = Semaphore::new(0);
@@ -49,10 +49,10 @@ pub unsafe fn spawn(led: Led, serial: Uart0) {
 
 /// Runs `f` with exclusive access to the UART.
 fn with_serial(f: impl FnOnce(&mut Uart0)) {
-    SERIAL_LOCK.take();
+    SERIAL_LOCK.lock();
     // SAFETY: holding SERIAL_LOCK means no other task is inside this function.
     f(unsafe { (*&raw mut SERIAL).as_mut() }.unwrap());
-    SERIAL_LOCK.give();
+    SERIAL_LOCK.unlock();
 }
 
 extern "C" fn blink() -> ! {

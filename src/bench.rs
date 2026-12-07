@@ -8,8 +8,10 @@
 //! is measured first and subtracted.
 //!
 //! A tick interrupt lands in roughly one round in twenty and inflates it, so `min` is
-//! the clean number and `max` shows the tick's cost on top. The output format is
-//! parsed by `tools/hil.py`; keep them in sync.
+//! the clean number and `max` shows the tick's cost on top. After each batch `pinger`
+//! also times an uncontended semaphore take + give and mutex lock + unlock (nobody else
+//! wants them, so neither blocks nor switches). The output format is parsed by
+//! `tools/hil.py`; keep them in sync.
 //!
 //! `--features bench-preempt` measures the other way into a switch, the tick. `spin_a`
 //! and `spin_b` share priority 1 and never yield, so only the end of a 5 ms slice can
@@ -18,7 +20,7 @@
 //! the next D25 edge (the other task's code running): `tools/la.py analyze --preempt`.
 //! Idle plus two tasks, as in the cooperative benchmark, so `pick` does the same work.
 
-use crate::sched;
+use crate::sched::{self, Mutex, Semaphore};
 use crate::uart::Uart0;
 use arduino_hal::pac::TC3;
 use arduino_hal::prelude::*;
@@ -27,6 +29,8 @@ use avr_device::interrupt;
 const ROUNDS: u32 = 1000;
 
 static mut SERIAL: Option<Uart0> = None;
+static SEMAPHORE: Semaphore = Semaphore::new(1);
+static MUTEX: Mutex = Mutex::new();
 
 /// SAFETY: call once, before interrupts are enabled.
 pub unsafe fn spawn(serial: Uart0, tc3: TC3) {
@@ -80,6 +84,25 @@ extern "C" fn pinger() -> ! {
             max,
             ROUNDS,
             overhead
+        )
+        .unwrap_infallible();
+        let (mut sem, mut mutex) = (u16::MAX, u16::MAX);
+        for _ in 0..ROUNDS {
+            let start = cycles();
+            SEMAPHORE.take();
+            SEMAPHORE.give();
+            sem = sem.min(cycles().wrapping_sub(start).saturating_sub(overhead));
+            let start = cycles();
+            MUTEX.lock();
+            MUTEX.unlock();
+            mutex = mutex.min(cycles().wrapping_sub(start).saturating_sub(overhead));
+        }
+        ufmt::uwriteln!(
+            &mut serial,
+            "bench: uncontended semaphore take+give min {}, mutex lock+unlock min {} cycles over {} rounds",
+            sem,
+            mutex,
+            ROUNDS
         )
         .unwrap_infallible();
         #[cfg(feature = "bench-detail")]
