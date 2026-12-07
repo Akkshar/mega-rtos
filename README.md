@@ -120,11 +120,15 @@ Each milestone ends with a number you measured, not just "it works".
   What's left in `next_task`: 16-bit index arithmetic and bounds checks in `pick`, and ten
   callee-saved registers it pushes and pops although the switch has just saved every register.
   **Still to do:** cooperative vs preemptive, and analyser screenshots.
-- [ ] **M7: hardware-in-the-loop CI.** The Mega lives on the Pi; a self-hosted runner flashes it
-  on every push and checks serial output plus analyser timings.
-  *Workflows ready*: `.github/workflows/build.yml` (GitHub-hosted: both builds + tool tests) and
-  `hil.yml` (self-hosted runner labelled `mega2560`: flash, run, check). `hil.yml` is manual-only
-  (Actions → hil → Run workflow) until a runner is registered.
+- [ ] **M7: hardware-in-the-loop CI.** A self-hosted runner on the machine the Mega is plugged into
+  flashes it, runs the benchmark and the demo, and checks the serial output (later: analyser timings too).
+  *Workflows*: `.github/workflows/build.yml` (GitHub-hosted, on every push: all builds + tool tests)
+  and `hil.yml` (self-hosted runner labelled `mega2560`: flash, run, check, upload the logs).
+  *Runner registered 2026-11-29*: the Mega is plugged into the laptop (not the Pi, as first
+  planned), so the runner runs there as the logged-in user, which gives it cargo, avr-gcc, avrdude,
+  uv and Git Bash. `hil.yml` stays manual (Actions → hil → Run workflow): the laptop also runs the
+  PREEMPT_RT study's analyser captures, and although `hil.py` refuses to flash during one (exit 3),
+  the job's `cargo build` would still load the CPU first.
 
 ## Measuring (M6) and testing (M7)
 
@@ -159,10 +163,12 @@ Both tools refuse to run (exit 3) while `campaign.py` or `sigrok-cli` from the P
 running (`tools/guard.py`); `--force` overrides. That rule exists because the Mega was flashed during
 one of the study's analyser captures on 2026-11-29.
 
-**Hardware-in-the-loop CI setup:** push this repo to GitHub, add a self-hosted runner on the machine
-the Mega is plugged into (Settings → Actions → Runners) with the extra label `mega2560`, and set the
-repository variable `MEGA_PORT` (e.g. `COM3`). The runner needs Rust (via `rust-toolchain.toml`),
-`avr-gcc`/`avrdude`, `uv`, and bash (Git Bash on Windows).
+**Hardware-in-the-loop CI setup:** add a self-hosted runner on the machine the Mega is plugged into
+(Settings → Actions → Runners) with the extra label `mega2560`, and set the repository variable
+`MEGA_PORT` (e.g. `COM3`). The runner needs Rust (via `rust-toolchain.toml`), `avr-gcc`/`avrdude`,
+`uv`, and bash (Git Bash on Windows), so run it as the user who installed them rather than as a
+service. Never give `hil.yml` a `pull_request` trigger: in a public repo that would run strangers'
+code on the runner's machine.
 
 Clock check: clone boards often run the ATmega2560 from a ceramic resonator, not a crystal. Measure the
 real tick rate against the analyser before you trust any absolute timing.

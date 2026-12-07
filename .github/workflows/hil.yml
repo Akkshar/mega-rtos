@@ -2,7 +2,8 @@
 # Register the runner with the label `mega2560` and set the repository variable
 # MEGA_PORT (e.g. COM3 or /dev/ttyUSB0). See README.md, "Hardware-in-the-loop CI".
 # tools/hil.py refuses to run while the PREEMPT_RT study is capturing (exit code 3).
-# Manual-only until a runner is registered; then add `push: branches: [main]` back.
+# Manual-only: the runner's machine also runs the PREEMPT_RT study's analyser captures,
+# and the build step below would load its CPU even when hil.py then refuses to flash.
 # Never trigger it on pull_request: in a public repo that would run strangers' code
 # on the runner machine.
 name: hil
