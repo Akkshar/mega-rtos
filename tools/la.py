@@ -2,7 +2,7 @@
 
 Wiring (analyser channel → Mega pin):
 
-    D5 → D11   Timer1 OC1A, toggled by hardware at every tick
+    D5 → D11   Timer1 OC1A, toggled by hardware at every tick interrupt
     D1 → D22   toggled by the tick ISR in software
     D2 → D23   task ID bit 0
     D3 → D24   task ID bit 1
@@ -18,9 +18,12 @@ analyser through the laptop's USB.
     python tools/la.py analyze --preempt target/la/preempt.vcd   # the bench-preempt build
 
 What it reports:
-- tick period and jitter, from D1 (software) and D5 (hardware) edge spacing
-- the Mega's real clock, scaling 16 MHz by the D5 period (the analyser's crystal is
-  ~100 ppm, far better than the Mega's resonator)
+- tick period and jitter, from D1 (software) and D5 (hardware) edge spacing. With
+  tickless idle the gap between two tick interrupts is a whole number of ticks, 1 or
+  more; the period and jitter come from the 1-tick gaps, and `tick_gaps_ms` counts
+  how many gaps of each length there were
+- the Mega's real clock, scaling 16 MHz by the tick period measured over the whole
+  capture (the analyser's crystal is ~100 ppm, far better than the Mega's resonator)
 - interrupt latency: from each D5 edge to the next D1 edge
 - the task timeline: share of time and number of runs per task ID, from D2–D4
 - how much of the time the CPU is awake (D6 high) and how often it wakes up
@@ -114,6 +117,39 @@ def spacing(times):
     }
 
 
+def tick_gaps(times):
+    """Splits edge times into gaps of k ticks each: {"single": the 1-tick gaps,
+    "k": every gap's k, "period_s": the tick period over the whole span}.
+
+    A first estimate of the period comes from gaps under 1.5 nominal ticks. Every gap is
+    then a whole number of those, so dividing the span by the total count gives the
+    period from all of the capture, not just the short gaps."""
+    d = [b - a for a, b in zip(times, times[1:])]
+    short = [x for x in d if x < 1.5 * NOMINAL_TICK_S]
+    if not short:
+        return None
+    first = statistics.median(short)
+    k = [max(1, round(x / first)) for x in d]
+    return {
+        "single": [x for x, n in zip(d, k) if n == 1],
+        "k": k,
+        "period_s": (times[-1] - times[0]) / sum(k),
+    }
+
+
+def spacing_of(gaps):
+    """Like `spacing`, but over a list of gap lengths."""
+    if not gaps:
+        return None
+    return {
+        "count": len(gaps),
+        "mean_us": round(statistics.mean(gaps) * 1e6, 3),
+        "min_us": round(min(gaps) * 1e6, 3),
+        "max_us": round(max(gaps) * 1e6, 3),
+        "stdev_us": round(statistics.pstdev(gaps) * 1e6, 3),
+    }
+
+
 def delays(starts, ends, window=NOMINAL_TICK_S / 2):
     """For each start time, the delay to the first end time at or after it, if that
     comes within `window` (later ones belong to another tick)."""
@@ -140,10 +176,20 @@ def analyze(path: Path, preempt=False):
     edges = parse_vcd(path)
     hw = transitions(edges.get(HW, []))
     sw = transitions(edges.get("D1", []))
-    result = {"file": str(path), "hw_tick": spacing(hw), "sw_tick": spacing(sw)}
+    hw_gaps, sw_gaps = tick_gaps(hw), tick_gaps(sw)
+    result = {
+        "file": str(path),
+        "hw_tick": spacing_of(hw_gaps["single"]) if hw_gaps else spacing(hw),
+        "sw_tick": spacing_of(sw_gaps["single"]) if sw_gaps else spacing(sw),
+    }
 
-    if result["hw_tick"]:
-        period = result["hw_tick"]["mean_us"] * 1e-6
+    if hw_gaps:
+        counts = {}
+        for n in hw_gaps["k"]:
+            counts[n] = counts.get(n, 0) + 1
+        result["tick_gaps_ms"] = {str(n): counts[n] for n in sorted(counts)}
+        period = hw_gaps["period_s"]
+        result["tick_period_us"] = round(period * 1e6, 4)
         result["mega_clock_hz"] = round(F_CPU * NOMINAL_TICK_S / period)
         result["mega_clock_error_pct"] = round((NOMINAL_TICK_S / period - 1) * 100, 3)
 

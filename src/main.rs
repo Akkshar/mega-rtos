@@ -4,7 +4,7 @@
 //! `--features bench` or `bench-preempt`, a context-switch benchmark (`bench.rs`), and
 //! starts the scheduler (`sched.rs`). Debug pins for the logic analyser:
 //!
-//!   D11 (OC1A)  toggled by Timer1 hardware at every tick
+//!   D11 (OC1A)  toggled by Timer1 hardware at every tick (compare match)
 //!   D22         toggled by the tick ISR in software
 //!   D23–D25     the running task's ID in binary (`bench-preempt`: D25 is set by
 //!               the running task itself)

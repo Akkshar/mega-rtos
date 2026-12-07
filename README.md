@@ -166,9 +166,10 @@ Each milestone ends with a number you measured, not just "it works".
   Sizes now: demo 7 394 B flash / 1 555 B RAM, `bench` 5 270 / 944, `bench-preempt` 4 578 / 871.
 
   **Ideas for later:** keep the earliest wake-up time and only scan the sleeping tasks when it has
-  come (FreeRTOS's `xNextTaskUnblockTime`), so most ticks skip the scan and its register cost; and
-  let `yield_now()` skip saving the call-clobbered registers, which the compiler already assumes a
-  call destroys (needs a marker in the frame so `restore` knows which kind it is popping).
+  come (FreeRTOS's `xNextTaskUnblockTime`), so most ticks skip the scan and its register cost (done,
+  see [Tickless idle](#after-the-roadmap-tickless-idle)); and let `yield_now()` skip saving the
+  call-clobbered registers, which the compiler already assumes a call destroys (needs a marker in
+  the frame so `restore` knows which kind it is popping).
 - [ ] **M7: hardware-in-the-loop CI.** A self-hosted runner on the machine the Mega is plugged into
   flashes it, runs the benchmark and the demo, and checks the serial output (later: analyser timings too).
   *Workflows*: `.github/workflows/build.yml` (GitHub-hosted, on every push: all builds + tool tests)
@@ -179,6 +180,79 @@ Each milestone ends with a number you measured, not just "it works".
   PREEMPT_RT study's analyser captures, and although `hil.py` refuses to flash during one (exit 3),
   the job's `cargo build` would still load the CPU first.
 
+## After the roadmap: tickless idle
+
+The 1 ms tick woke the CPU 1 000 times a second, even when every task was asleep for the next
+100 ms. Two steps brought that down to 12 wake-ups a second, and the clock stays exact.
+
+**Instrumenting first.** D26 is high while the CPU is awake: the tick vector raises it with its first
+instruction, and the idle task lowers it right before `sleep` (`cli; cbi; sei; sleep`: the AVR always
+executes the instruction after `sei` before it takes an interrupt, so a tick can't land between
+`cbi` and `sleep`). `la.py` records it on D6 and reports awake time and wake-ups per second; the
+demo's report line gained `irq/s`.
+
+**Step 1: skip the wake-up scan until the next deadline.** Sleeping tasks sit in a linked list
+sorted by deadline (FreeRTOS keeps its delayed list the same way), and `NEXT_WAKE` caches the head's
+deadline. A tick compares the time with that one value, and only when it has come does
+`wake_sleepers` (out of line) pop the due tasks. `on_tick` now saves 2 callee-saved registers
+instead of 16. The work moves to `sleep_until`, which walks the list to insert in order: a sleep
+costs about 9 µs more. Two unsorted versions were worse: a full scan that also found the earliest
+deadline made waking ticks take 48 µs, and a two-pass scan 50 µs.
+
+**Step 2: tickless idle.** Before each `sleep`, the idle task stretches Timer1's period to end when
+the next sleeper is due: OCR1A = N · 250 − 1 for N ms (at most 255). The tick that ends the stretch
+adds N to the tick count and sets the 1 ms period back. Timer1 keeps counting the same 4 µs steps,
+so nothing is estimated and the clock can't drift (the analyser still measures 15.8715 MHz, now
+over the whole capture). The details:
+
+- CTC mode doesn't buffer OCR1A, so a write takes effect at once. Raising it is safe: the counter
+  is somewhere in 0–249, below the new value.
+- The idle task runs with interrupts off from reading `NEXT_WAKE` to `sleep`, but the 1 ms compare
+  match may already have come in that time. `stretch_until` writes OCR1A first and then checks the
+  compare flag: if it is set, the counter has wrapped, so it goes back to 1 ms and the pending tick
+  counts as 1 ms.
+- It relies on the tick being the only interrupt that makes a task Ready (the UART is polled), so
+  only the idle task ever runs inside a stretched period. An interrupt-driven UART would have to cut
+  a stretch short at the next whole millisecond before waking a task.
+
+| Demo on the analyser | 1 ms tick | step 1: sorted sleepers | step 2: tickless idle |
+|---|---|---|---|
+| CPU awake (D26 high) | 6.42 % | 4.95 % | **3.01 %** |
+| wake-ups from sleep per second | 964 | 964 | **12.1** |
+| tick interrupts per second | 1 000 | 1 000 | **40** |
+| CPU awake for a tick that wakes nobody | 34.5 µs | 19.0 µs | none left |
+| tick → woken `producer` chosen, median | 39.25 µs | 36.0 µs | 38.75 µs |
+| `producer` chosen → `consumer` chosen (give, sleep, switch), median | 48.25 µs | 56.9 µs | 55.75 µs |
+| ISR latency, D11 → D22, median | 10.75 µs | 9.0 µs | 8.75 µs |
+| `bench-preempt`: tick → next task running, median (12 MHz) | 36.08 µs | 29.42 µs | **29.33 µs** |
+
+In 4 s the gaps between tick interrupts were 1 ms (111 times), 50 ms (16), 72–73 ms (4) and 100 ms
+(27). `producer` wakes every 100 ms and `blink` every 250 ms, hence the 50 ms gaps. The 1 ms ticks
+come only while `report` and `consumer` print, which both do right after each whole second. Their
+prints busy-wait on the polled UART for ~28 ms, which also leaves the 72 ms gap to the next
+`producer` wake. `report` (2.0 % of the time)
+and `consumer`'s prints (0.9 %) are nearly all of the remaining awake time, so the next win is an
+interrupt-driven UART. hil.py now checks `irq/s <= 100`. The demo's own busy figure stays at
+2.7–2.8 %: it counts ticks that found a task running, and the do-nothing ticks always counted as
+idle. The wake after a semaphore give is 88–92 µs, as after step 1 (76 µs with the 1 ms tick; the
+difference is the sorted insert). The deepest idle stack went 65 → 57 → 61 B: `on_tick` runs on
+whichever stack the tick interrupts, so its smaller frame saved 8 B, and `stretch_until` pushes 4
+registers. Demo 8 254 B flash / 1 583 B RAM.
+
+**Where the stretch bookkeeping goes.** Ending a stretch means reading the period length, adding it
+to the tick count and writing OCR1A back to 249. Three placements, against step 1 (A and B
+measured on the analyser, C judged from the disassembly):
+
+| Placement | ticks that interrupt a busy task | waking a sleeper from a stretch |
+|---|---|---|
+| A: in `advance`, on every tick | +9 cycles (preemption 29.42 → 30.0 µs) | +16 cycles (tick → `producer` 36.0 → 37.0 µs) |
+| **B: `end_stretch`, only on ticks that find idle running** | **±0** (29.33 µs) | +44 cycles (38.75 µs): the tick count is updated twice |
+| C: `advance(CURRENT == IDLE)` | ~+12: the compiler loads `CURRENT` first and keeps the generic add | ~+16 |
+
+B is what's in the code. The tick that preempts a busy task is the real-time path, and the slower
+path only runs when the CPU has just been idle. FreeRTOS splits it the same way: its tick handler stays
+the same, and the idle task's tickless code steps the tick count forward (`vTaskStepTick`).
+
 ## Measuring (M6) and testing (M7)
 
 | Analyser channel (silkscreen) | Mega pin | Signal |
@@ -186,6 +260,7 @@ Each milestone ends with a number you measured, not just "it works".
 | D5 (CH6) | D11 (OC1A) | Timer1 toggles it **in hardware** at every tick |
 | D1 (CH2) | D22 | the tick ISR toggles it in software |
 | D2–D4 (CH3–CH5) | D23–D25 | running task ID, bits 0–2 (`bench-preempt`: D23–D24 only; D25 is set by the running task itself) |
+| D6 (CH7) | D26 | high while the CPU is awake (raised by the tick vector, lowered by idle before `sleep`) |
 
 D0 (CH1) and the analyser's GND lead stay on the Raspberry Pi for the PREEMPT_RT study, so nothing
 moves on the Pi's header. The Mega shares ground with the analyser through the laptop's USB.
@@ -202,7 +277,8 @@ uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rto
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt  # banner only
 
-# Logic analyser: 2 s at 4 MHz, then tick jitter, real clock, ISR latency, task timeline
+# Logic analyser: 2 s at 4 MHz, then tick jitter, real clock, ISR latency, task timeline,
+# awake time, wake-ups/s and the gaps between tick interrupts (tickless idle stretches them)
 python tools/la.py capture --out target/la/demo.vcd
 python tools/la.py analyze target/la/demo.vcd
 # With bench-preempt on the board: tick edge -> ID change -> next task running, per switch.

@@ -78,7 +78,7 @@ def capture(port, baud, seconds):
         sys.exit(2)
 
 
-def check_demo(lines, max_latency_us, max_busy):
+def check_demo(lines, max_latency_us, max_busy, max_irq=100):
     reports = [m for m in map(REPORT.search, lines) if m]
     events = [m for m in map(EVENT.search, lines) if m]
     # The first report covers the start-up second, so judge the steady state after it.
@@ -105,6 +105,10 @@ def check_demo(lines, max_latency_us, max_busy):
         and all(v <= STACK_SIZE - STACK_HEADROOM for v in metrics["stack_used"].values()),
         f"worst wake latency <= {max_latency_us} us": metrics["wake_latency_us_worst"] is not None
         and metrics["wake_latency_us_worst"] <= max_latency_us,
+        # Tickless idle: the tick only interrupts while tasks run or one is due, not
+        # 1000 times a second.
+        f"tickless: irq/s <= {max_irq}": bool(metrics["irq_per_s"])
+        and max(metrics["irq_per_s"]) <= max_irq,
     }
     return metrics, checks
 
@@ -143,6 +147,7 @@ def main():
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--max-latency-us", type=int, default=1000)
     ap.add_argument("--max-busy", type=float, default=20.0)
+    ap.add_argument("--max-irq", type=int, default=100, help="demo: tick interrupts per second")
     ap.add_argument("--max-round-trip", type=int, default=2000)
     ap.add_argument("--log", help="also write the raw serial lines here")
     ap.add_argument("--force", action="store_true", help="skip the PREEMPT_RT busy check")
@@ -156,7 +161,7 @@ def main():
         Path(args.log).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if args.mode == "demo":
-        metrics, checks = check_demo(lines, args.max_latency_us, args.max_busy)
+        metrics, checks = check_demo(lines, args.max_latency_us, args.max_busy, args.max_irq)
     elif args.mode == "bench":
         metrics, checks = check_bench(lines, args.max_round_trip)
     else:

@@ -1,6 +1,7 @@
 //! Debug pins on port A for the logic analyser.
 //!
-//!   D22 (PA0)        toggles on every tick: each edge is one tick
+//!   D22 (PA0)        toggles on every tick interrupt: 1 ms apart, or longer while the
+//!                    idle task has stretched the period (tickless idle, tick.rs)
 //!   D23–D25 (PA1–3)  the running task's ID in binary, updated on every switch
 //!   D26 (PA4)        high while the CPU is awake: the tick ISR raises it first thing,
 //!                    the idle task lowers it right before `sleep` (both in sched.rs)

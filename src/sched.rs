@@ -193,7 +193,10 @@ extern "C" fn on_tick(sp: u16) -> u16 {
             return sp; // `start` hasn't switched to the first task yet
         }
         if CURRENT == IDLE {
-            IDLE_TICKS = IDLE_TICKS.wrapping_add(1);
+            // Only the idle task stretches the tick period (tickless idle), so only a
+            // tick that finds it running can end a stretch, and only those pay for it.
+            let period = tick::end_stretch();
+            IDLE_TICKS = IDLE_TICKS.wrapping_add(period as u32);
         }
 
         // Most ticks wake nobody: one comparison instead of scanning every task.
@@ -358,8 +361,8 @@ pub fn sleep_until(deadline: u32) {
 /// deadline. Interrupts are off.
 ///
 /// Every pending deadline lies less than FAR ticks ahead, so the signed difference of
-/// two of them says which comes first, even across the u32 wrap; no need to read the
-/// time. (Comparing "ticks from now" instead cost the producer 16 µs more per sleep.)
+/// two of them says which comes first, even across the u32 wrap, without reading the
+/// time.
 unsafe fn insert_sleeper(id: usize, deadline: u32) {
     unsafe {
         let mut prev = NONE;
@@ -385,17 +388,27 @@ unsafe fn insert_sleeper(id: usize, deadline: u32) {
 }
 
 /// The idle task: runs only when nothing else is Ready, and halts the CPU until the
-/// next interrupt (the tick, at the latest) instead of spinning.
+/// next interrupt instead of spinning. Before each sleep it stretches the tick period
+/// to end when the next sleeper is due (tickless idle, see `tick::stretch_until`), so
+/// the CPU stays asleep through the ticks in between. FreeRTOS does the same from its
+/// idle task (`portSUPPRESS_TICKS_AND_SLEEP`).
 pub extern "C" fn idle() -> ! {
     // SAFETY: only the idle task touches SMCR. "Idle" sleep keeps the timers and
     // UART running, so the tick still wakes us.
     unsafe { CPU::steal() }.smcr().write(|w| w.sm().idle().se().set_bit());
     loop {
-        // Lower the awake pin (D26), then sleep. The AVR always executes the instruction
-        // after `sei` before it takes an interrupt, so a tick can't land between `cbi`
-        // and `sleep` and leave the pin low while the CPU is awake.
-        // SAFETY: interrupts are on again before `sleep`, so a wake-up will come.
-        unsafe { asm!("cli", "cbi 0x02, 4", "sei", "sleep") };
+        // Interrupts off from reading NEXT_WAKE to `sleep`, so the tick can't change it
+        // or end the period in between. Then lower the awake pin (D26) and sleep: the AVR
+        // always executes the instruction after `sei` before it takes an interrupt, so a
+        // tick can't land between `cbi` and `sleep` and leave the pin low while the CPU
+        // is awake.
+        // SAFETY: interrupts are on again before `sleep`, so a wake-up will come; the
+        // `asm!` blocks are compiler barriers, so the NEXT_WAKE read stays between them.
+        unsafe {
+            asm!("cli");
+            tick::stretch_until(NEXT_WAKE);
+            asm!("cbi 0x02, 4", "sei", "sleep");
+        }
     }
 }
 
