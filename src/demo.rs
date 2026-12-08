@@ -1,24 +1,23 @@
-//! The demo: six tasks exercising priorities, sleep, semaphores and the interrupt-driven
-//! UART.
+//! The demo: six tasks exercising priorities, sleep, a mutex, a message queue and the
+//! interrupt-driven UART.
 //!
 //! | id | task     | prio | does                                                   |
 //! |----|----------|------|--------------------------------------------------------|
 //! | 0  | idle     | 0    | sleeps the CPU when nothing else is Ready              |
 //! | 1  | report   | 1    | once a second: CPU load, switches, interrupts, stacks  |
 //! | 2  | blink    | 2    | toggles the LED every 250 ms                           |
-//! | 3  | consumer | 2    | waits on SIGNAL, measures how long the wake-up took    |
-//! | 4  | producer | 3    | every 100 ms: timestamps and gives SIGNAL              |
+//! | 3  | consumer | 2    | receives EVENTS: checks the order, times the wake-up   |
+//! | 4  | producer | 3    | every 100 ms sends a timestamped event; once a second  |
+//! |    |          |      | a burst of BURST instead, more than EVENTS holds       |
 //! | 5  | shell    | 2    | waits for a key: `t` prints `top`, `h` the help        |
 //!
 //! `report`, `consumer` and `shell` all print, so the UART sits behind SERIAL_LOCK, a
 //! mutex: while `consumer` or `shell` (priority 2) waits for it, `report` (priority 1)
 //! runs at priority 2. The line formats are parsed by `tools/hil.py`; keep them in sync.
 
-use crate::sched::{self, Semaphore, State, TASKS};
+use crate::sched::{self, Queue, State, TASKS};
 use crate::{led::Led, tick, uart, uart::Uart0};
 use arduino_hal::prelude::*;
-use avr_device::interrupt::{self, Mutex};
-use core::cell::Cell;
 use ufmt::{uDisplay, uWrite, uwrite, uwriteln, Formatter};
 
 const NAMES: [&str; TASKS] = ["idle", "report", "blink", "consumer", "producer", "shell"];
@@ -28,10 +27,23 @@ static mut LED: Option<Led> = None;
 static mut SERIAL: Option<Uart0> = None;
 static SERIAL_LOCK: sched::Mutex = sched::Mutex::new();
 
-/// Given by `producer`, taken by `consumer`.
-static SIGNAL: Semaphore = Semaphore::new(0);
-/// When `producer` last gave SIGNAL.
-static GIVEN_AT: Mutex<Cell<Option<tick::Stamp>>> = Mutex::new(Cell::new(None));
+/// What `producer` sends `consumer`: a sequence number, so `consumer` can tell if one
+/// went missing or came out of order, and, for a single event, when it was sent.
+#[derive(Clone, Copy)]
+struct Event {
+    seq: u32,
+    /// None for the events of a burst: they wait in the queue behind each other, so
+    /// their delay says nothing about how fast `consumer` wakes up.
+    sent_at: Option<tick::Stamp>,
+}
+
+/// From `producer` to `consumer`.
+static EVENTS: Queue<Event, SLOTS> = Queue::new();
+const SLOTS: usize = 4;
+/// Once a second `producer` sends this many events at once, two more than EVENTS holds,
+/// so it has to wait for room twice and `consumer` runs in between. If `send` didn't
+/// wait, events would go missing or come out of order, and `consumer` counts those.
+const BURST: u32 = SLOTS as u32 + 2;
 
 /// SAFETY: call once, before interrupts are enabled.
 pub unsafe fn spawn(led: Led, serial: Uart0) {
@@ -58,7 +70,7 @@ fn with_serial(f: impl FnOnce(&mut Uart0)) {
 extern "C" fn blink() -> ! {
     // SAFETY: only this task ever takes LED.
     let mut led = unsafe { (*&raw mut LED).take() }.unwrap();
-    let mut deadline = tick::now();
+    let mut deadline: u32 = 0; // on the timeline `producer` uses
     loop {
         deadline = deadline.wrapping_add(250);
         sched::sleep_until(deadline);
@@ -67,28 +79,67 @@ extern "C" fn blink() -> ! {
 }
 
 extern "C" fn producer() -> ! {
-    let mut deadline = tick::now();
+    // Deadlines count from boot, as `blink`'s do, so the two wake on the same tick every
+    // 500 ms. `blink` shares `consumer`'s priority and comes first in `pick`'s scan, so
+    // on those ticks `consumer` also waits for `blink` to run: about 40 us more, and the
+    // demo's worst wake latency. Counting from each task's start instead made that
+    // happen or not by accident, depending on whether a tick boundary fell between the
+    // two tasks' first runs.
+    let mut deadline: u32 = 0;
+    let mut seq: u32 = 0;
+    let mut period: u8 = 0;
     loop {
         deadline = deadline.wrapping_add(100);
         sched::sleep_until(deadline);
-        interrupt::free(|cs| GIVEN_AT.borrow(cs).set(Some(tick::stamp())));
-        SIGNAL.give();
+        period += 1;
+        if period < 10 {
+            EVENTS.send(Event { seq, sent_at: Some(tick::stamp()) });
+            seq = seq.wrapping_add(1);
+            continue;
+        }
+        // The burst. `consumer` has emptied the queue since the last event, so the first
+        // SLOTS sends go straight in and the next one waits. `consumer` (priority 2) then
+        // gets the CPU, and its first `receive` wakes this task (priority 3), which takes
+        // the CPU straight back to send it. The last one waits the same way.
+        period = 0;
+        for _ in 0..BURST {
+            EVENTS.send(Event { seq, sent_at: None });
+            seq = seq.wrapping_add(1);
+        }
     }
 }
 
 extern "C" fn consumer() -> ! {
     let mut events: u32 = 0;
-    let mut worst: u32 = 0;
+    let mut expected: u32 = 0;
+    let (mut in_bursts, mut out_of_sequence) = (0u32, 0u32);
+    let (mut latency, mut worst) = (0, 0);
     loop {
-        SIGNAL.take();
-        let given = interrupt::free(|cs| GIVEN_AT.borrow(cs).get());
-        let latency = given.map_or(0, tick::elapsed_us);
-        worst = worst.max(latency);
+        let event = EVENTS.receive();
+        match event.sent_at {
+            Some(sent) => {
+                latency = tick::elapsed_us(sent);
+                worst = worst.max(latency);
+            }
+            None => in_bursts += 1,
+        }
+        if event.seq != expected {
+            out_of_sequence += 1;
+        }
+        expected = event.seq.wrapping_add(1);
         events += 1;
         if events % 10 == 0 {
             with_serial(|s| {
-                uwriteln!(s, "  event {}: woke {} us after give (worst {} us)", events, latency, worst)
-                    .unwrap_infallible()
+                uwriteln!(
+                    s,
+                    "  event {}: woke {} us after send (worst {} us), {} in bursts, {} out of sequence",
+                    events,
+                    latency,
+                    worst,
+                    in_bursts,
+                    out_of_sequence
+                )
+                .unwrap_infallible()
             });
         }
     }

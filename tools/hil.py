@@ -32,27 +32,31 @@ STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
 # the same on every run, so the margins can be tight. A change that is meant to move a
 # number updates its gate in the same commit. Override one with --gate NAME=VALUE.
 GATES = {
-    # bench: yield_now() round trip between two tasks. 560 now; 664 before yield_now
+    # bench: yield_now() round trip between two tasks. 559 now; 664 before yield_now
     # saved a short frame, 802 before the range loops in pick(), 1 464 before the
     # `% TASKS` fix.
     "round_trip_min_cycles": 600,
-    # bench: the slowest round in a report, the one the tick interrupt lands in. 850 now,
+    # bench: the slowest round in a report, the one the tick interrupt lands in. 849 now,
     # 950 before the short frame.
     "round_trip_max_cycles": 920,
-    # bench: uncontended semaphore take + give, 49 now; 106-109 while every give scanned
+    # bench: uncontended semaphore take + give, 47 now; 106-109 while every give scanned
     # the tasks for waiters.
     "semaphore_cycles": 60,
     # bench: uncontended mutex lock + unlock, 74 now; 154 without the waiter count's fast path.
     "mutex_cycles": 90,
-    # demo: consumer's worst wake-up after the producer's give, 92 us now.
+    # bench: uncontended queue send + receive of a 2-byte item, 91 now.
+    "queue_cycles": 110,
+    # demo: consumer's worst wake-up after the producer's send, 120 us now: on the ticks
+    # `blink` (same priority, runs first) wakes on too. 80 us on the others.
     "wake_latency_us": 150,
     # demo: the receive interrupt that `t` raises -> the shell running, 64 us now. The
     # interrupt asks for the switch through INT6; without it the shell would wait for
     # the next tick that switches, milliseconds later.
     "key_latency_us": 100,
-    # demo: CPU busy in the busiest second after start-up, 1.07 % now.
+    # demo: CPU busy in the busiest second after start-up, 1.23 % now (1.07 % before the
+    # producer's bursts).
     "busy_pct": 2.0,
-    # demo: tick interrupts per second, 16 now (22 in the second the shell prints `top`);
+    # demo: tick interrupts per second, 18 now (24 in the second the shell prints `top`);
     # 1 000 before tickless idle.
     "ticks_per_s": 30,
     # inversion: high's wait for the mutex, 2 176 us now (low's last 2 ms of work).
@@ -76,9 +80,15 @@ REPORT = re.compile(
 TOP = re.compile(r"top: t=(\d+) ms, CPU over the last (\d+) ms")
 TOP_ROW = re.compile(r"^\s+(\d) (\w+)\s+(\d+) (\w+)\s+(\d+)\.(\d\d)\s+(\d+) B$")
 KEY = re.compile(r"key: shell ran (\d+) us after the receive interrupt")
-EVENT = re.compile(r"event (\d+): woke (\d+) us after give \(worst (\d+) us\)")
+EVENT = re.compile(
+    r"event (\d+): woke (\d+) us after send \(worst (\d+) us\), (\d+) in bursts, (\d+) out of sequence"
+)
 BENCH = re.compile(r"bench: yield round trip min (\d+) avg (\d+) max (\d+) cycles")
-LOCKS = re.compile(r"bench: uncontended semaphore take\+give min (\d+), mutex lock\+unlock min (\d+) cycles")
+# Before the queue (2026-12-08) the line ended after the mutex; the tests replay such logs.
+LOCKS = re.compile(
+    r"bench: uncontended semaphore take\+give min (\d+), mutex lock\+unlock min (\d+)"
+    r"(?:, queue send\+receive min (\d+))? cycles"
+)
 INVERSION = re.compile(
     r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
     r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
@@ -185,6 +195,8 @@ def check_demo(lines, gates=GATES):
         "top": top,
         "wake_latency_us_last": int(events[-1].group(2)) if events else None,
         "wake_latency_us_worst": int(events[-1].group(3)) if events else None,
+        "events_in_bursts": int(events[-1].group(4)) if events else 0,
+        "events_out_of_sequence": int(events[-1].group(5)) if events else None,
         "key_latency_us": [int(m[1]) for m in map(KEY.search, lines) if m],
     }
     checks = {
@@ -196,6 +208,10 @@ def check_demo(lines, gates=GATES):
         and all(v <= STACK_SIZE - STACK_HEADROOM for v in metrics["stack_used"].values()),
         f"worst wake latency <= {max_latency_us} us": metrics["wake_latency_us_worst"] is not None
         and metrics["wake_latency_us_worst"] <= max_latency_us,
+        # Once a second the producer sends two more events than the queue holds, so it
+        # must wait for room; a queue that dropped or overwrote one would break the order.
+        "queue: bursts overfill it, nothing lost or reordered": metrics["events_in_bursts"] > 0
+        and metrics["events_out_of_sequence"] == 0,
         # Tickless idle: the tick only interrupts while tasks run or one is due, not
         # 1000 times a second.
         f"ticks/s <= {max_ticks}": bool(metrics["ticks_per_s"])
@@ -216,6 +232,7 @@ def check_bench(lines, gates=GATES):
     locks = [m for m in map(LOCKS.search, lines) if m]
     mins, maxes = [int(m[1]) for m in rows], [int(m[3]) for m in rows]
     sems, mutexes = [int(m[1]) for m in locks], [int(m[2]) for m in locks]
+    queues = [int(m[3]) for m in locks if m[3]]
     metrics = {
         "rounds_reported": len(rows),
         "round_trip_cycles_min": min(mins, default=None),
@@ -225,6 +242,7 @@ def check_bench(lines, gates=GATES):
         "per_switch_us_min": round(min(mins) / 2 / 16, 2) if mins else None,
         "semaphore_take_give_cycles_min": min(sems, default=None),
         "mutex_lock_unlock_cycles_min": min(mutexes, default=None),
+        "queue_send_receive_cycles_min": min(queues, default=None),
     }
     g = gates
     checks = {
@@ -238,6 +256,8 @@ def check_bench(lines, gates=GATES):
         and min(sems) <= g["semaphore_cycles"],
         f"mutex lock+unlock <= {g['mutex_cycles']} cycles": bool(mutexes)
         and min(mutexes) <= g["mutex_cycles"],
+        f"queue send+receive <= {g['queue_cycles']} cycles": bool(queues)
+        and min(queues) <= g["queue_cycles"],
     }
     return metrics, checks
 

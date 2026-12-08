@@ -14,7 +14,7 @@ import la
 DEMO_LOG = """\
 mega-rtos M5 demo: 6 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 t=1001 ms  busy 0.20%  switches/s=37  ticks/s=12  uart irq/s=71  stack: idle 65 report 120 blink 60 consumer 90 producer 70 shell 150 B
-  event 10: woke 36 us after give (worst 52 us)
+  event 10: woke 80 us after send (worst 80 us), 1 in bursts, 0 out of sequence
 t=2001 ms  busy 0.43%  switches/s=39  ticks/s=16  uart irq/s=187  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 150 B
 top: t=2035 ms, CPU over the last 2034 ms
  id task      prio state       cpu %  stack
@@ -25,15 +25,15 @@ top: t=2035 ms, CPU over the last 2034 ms
   4 producer  3 sleeping      0.05   80 B
   5 shell     2 running       0.00  219 B
 key: shell ran 64 us after the receive interrupt (worst 64 us)
-  event 20: woke 40 us after give (worst 52 us)
+  event 20: woke 120 us after send (worst 120 us), 6 in bursts, 0 out of sequence
 t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 219 B
 """
 
 BENCH_LOG = """\
 mega-rtos bench: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-bench: yield round trip min 560 avg 570 max 850 cycles over 1000 rounds (timer read 7 cycles)
-bench: uncontended semaphore take+give min 49, mutex lock+unlock min 74 cycles over 1000 rounds
-bench: yield round trip min 560 avg 570 max 850 cycles over 1000 rounds (timer read 7 cycles)
+bench: yield round trip min 559 avg 569 max 849 cycles over 1000 rounds (timer read 7 cycles)
+bench: uncontended semaphore take+give min 47, mutex lock+unlock min 74, queue send+receive min 91 cycles over 1000 rounds
+bench: yield round trip min 559 avg 569 max 849 cycles over 1000 rounds (timer read 7 cycles)
 """
 
 INVERSION_LOG = """\
@@ -131,7 +131,8 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["busy_pct_max"], 0.43)  # the start-up second is skipped
         self.assertEqual(metrics["stack_used"]["report"], 121)
         self.assertEqual(metrics["stack_used"]["shell"], 219)
-        self.assertEqual(metrics["wake_latency_us_worst"], 52)
+        self.assertEqual(metrics["wake_latency_us_worst"], 120)
+        self.assertEqual((metrics["events_in_bursts"], metrics["events_out_of_sequence"]), (6, 0))
         self.assertEqual(metrics["ticks_per_s"], [16, 16])
         self.assertEqual(metrics["uart_irq_per_s"], [187, 188])
         top = metrics["top"]
@@ -166,6 +167,21 @@ class TestHilParsers(unittest.TestCase):
         _, checks = hil.check_demo([l for l in DEMO_LOG.splitlines() if not l.startswith("key:")])
         self.assertFalse(checks["key wake latency <= 100 us"])
 
+    def test_demo_queue_check(self):
+        name = "queue: bursts overfill it, nothing lost or reordered"
+        # A queue that dropped or overwrote an event when full shows up as a gap.
+        log = DEMO_LOG.replace("6 in bursts, 0 out of", "6 in bursts, 2 out of")
+        _, checks = hil.check_demo(log.splitlines())
+        self.assertFalse(checks[name])
+        # No bursts means nothing ever filled the queue, so the order proves nothing.
+        log = DEMO_LOG.replace("1 in bursts", "0 in bursts").replace("6 in bursts", "0 in bursts")
+        _, checks = hil.check_demo(log.splitlines())
+        self.assertFalse(checks[name])
+        # The demo before the queue (a semaphore and a shared stamp) printed no counts.
+        log = DEMO_LOG.replace("after send", "after give").replace(", 1 in bursts, 0 out of sequence", "")
+        _, checks = hil.check_demo(log.replace(", 6 in bursts, 0 out of sequence", "").splitlines())
+        self.assertFalse(checks[name])
+
     def test_demo_fails_on_deep_stack(self):
         log = DEMO_LOG.replace("report 121", "report 300")
         _, checks = hil.check_demo(log.splitlines())
@@ -173,11 +189,12 @@ class TestHilParsers(unittest.TestCase):
 
     def test_bench(self):
         metrics, checks = hil.check_bench(BENCH_LOG.splitlines())
-        self.assertEqual(metrics["round_trip_cycles_min"], 560)
-        self.assertEqual(metrics["round_trip_cycles_max"], [850, 850])
-        self.assertEqual(metrics["per_switch_us_min"], 17.5)
-        self.assertEqual(metrics["semaphore_take_give_cycles_min"], 49)
+        self.assertEqual(metrics["round_trip_cycles_min"], 559)
+        self.assertEqual(metrics["round_trip_cycles_max"], [849, 849])
+        self.assertEqual(metrics["per_switch_us_min"], 17.47)
+        self.assertEqual(metrics["semaphore_take_give_cycles_min"], 47)
         self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 74)
+        self.assertEqual(metrics["queue_send_receive_cycles_min"], 91)
         self.assertTrue(all(checks.values()), checks)
 
     def test_bench_needs_the_lock_line(self):
@@ -185,21 +202,32 @@ class TestHilParsers(unittest.TestCase):
         _, checks = hil.check_bench(log)
         self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])
         self.assertFalse(checks["semaphore take+give <= 60 cycles"])
+        self.assertFalse(checks["queue send+receive <= 110 cycles"])
+
+    def test_bench_before_the_queue(self):
+        # The lock line ended after the mutex: those numbers still parse, the queue's fails.
+        log = BENCH_LOG.replace(", queue send+receive min 91", "")
+        metrics, checks = hil.check_bench(log.splitlines())
+        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 74)
+        self.assertTrue(checks["mutex lock+unlock <= 90 cycles"])
+        self.assertFalse(checks["queue send+receive <= 110 cycles"])
+        _, checks = hil.check_bench(BENCH_LOG.replace("receive min 91", "receive min 130").splitlines())
+        self.assertFalse(checks["queue send+receive <= 110 cycles"])
 
     def test_gates_catch_the_earlier_slow_versions(self):
         # Each of these is a number the board really printed before a fix.
         for before in ("min 664 avg 678", "min 802 avg 823"):  # the whole frame; no range loops
-            log = BENCH_LOG.replace("min 560 avg 570", before)
+            log = BENCH_LOG.replace("min 559 avg 569", before)
             _, checks = hil.check_bench(log.splitlines())
             self.assertFalse(checks["round trip min <= 600 cycles"], before)
         for before in ("max 950", "max 1184"):  # the whole frame; M6, before tickless idle
-            _, checks = hil.check_bench(BENCH_LOG.replace("max 850", before).splitlines())
+            _, checks = hil.check_bench(BENCH_LOG.replace("max 849", before).splitlines())
             self.assertFalse(checks["slowest round <= 920 cycles"], before)
         _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 74", "lock+unlock min 154").splitlines())
         self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])  # before the waiter count
-        _, checks = hil.check_bench(BENCH_LOG.replace("take+give min 49", "take+give min 106").splitlines())
+        _, checks = hil.check_bench(BENCH_LOG.replace("take+give min 47", "take+give min 106").splitlines())
         self.assertFalse(checks["semaphore take+give <= 60 cycles"])  # before its waiter count
-        _, checks = hil.check_demo(DEMO_LOG.replace("worst 52 us", "worst 156 us").splitlines())
+        _, checks = hil.check_demo(DEMO_LOG.replace("worst 120 us", "worst 156 us").splitlines())
         self.assertFalse(checks["worst wake latency <= 150 us"])  # before the `% TASKS` fix
         _, checks = hil.check_demo(DEMO_LOG.replace("busy 0.43%", "busy 2.50%").splitlines())
         self.assertFalse(checks["busy <= 2.0%"])  # M6, with the 1 ms tick and the blocking UART

@@ -1,8 +1,8 @@
-//! M5: a preemptive fixed-priority scheduler with sleep, semaphores, mutexes and an idle
-//! task.
+//! M5: a preemptive fixed-priority scheduler with sleep, semaphores, mutexes, message
+//! queues and an idle task.
 //!
 //! Every task is Ready, Sleeping (until a tick count) or Blocked (on a semaphore, a
-//! mutex or another wait channel). The scheduler always runs the highest-priority Ready
+//! mutex, a queue or another wait channel). The scheduler always runs the highest-priority Ready
 //! task; tasks of equal priority take turns, `SLICE` ticks each. The idle task has
 //! priority 0 and never blocks, so there is always something to run, and it puts the
 //! CPU to sleep until the next interrupt.
@@ -12,7 +12,7 @@
 //! inheritance, see `Mutex`).
 //!
 //! The decisions (who runs next, the sleeper list, wait channels, semaphore counts,
-//! mutex ownership and inheritance) live in the `kernel` crate (`kernel/`), which builds
+//! mutex ownership and inheritance, queue contents) live in the `kernel` crate (`kernel/`), which builds
 //! for the PC too and is unit-tested there. This module keeps one `kernel::Sched` in a
 //! static and does the mechanism around it: critical sections, stacks, registers, the
 //! tick, switching.
@@ -61,8 +61,8 @@
 //! so it is a timing margin in the chip, not a race in this code. README, "The bench
 //! reset bug", has the hunt.
 //!
-//! `sleep_until`, `Semaphore::take` and `Semaphore::give` change task states and then
-//! yield *inside* `interrupt::free`. The yield saves SREG with I clear, so when the task
+//! `sleep_until`, `Semaphore::take` and `Semaphore::give` (and the mutex and queue
+//! operations) change task states and then yield *inside* `interrupt::free`. The yield saves SREG with I clear, so when the task
 //! is switched back in it is still inside its critical section, and the tick can't
 //! slip in between "mark myself sleeping" and "switch away".
 //!
@@ -498,8 +498,11 @@ pub extern "C" fn idle() -> ! {
 /// wakes the tasks waiting on it, switching at once if one outranks the caller.
 /// For signalling between tasks. With an initial count of 1 it works as a lock, but one
 /// without an owner (any task may `give`), so it can't lend priorities: use `Mutex`.
+// The demo passes its events through a `Queue`; the bench and inversion builds use this.
+#[cfg_attr(not(any(feature = "bench", feature = "inversion")), allow(dead_code))]
 pub struct Semaphore(kernel::Semaphore);
 
+#[cfg_attr(not(any(feature = "bench", feature = "inversion")), allow(dead_code))]
 impl Semaphore {
     pub const fn new(count: u8) -> Self {
         Semaphore(kernel::Semaphore::new(count))
@@ -568,6 +571,51 @@ impl Mutex {
                 yield_now();
             }
         });
+    }
+}
+
+/// A first-in, first-out queue of up to `C` items of type `T`, copied in and out: for
+/// passing data between tasks, where a semaphore would only say that something
+/// happened. `send` waits while the queue is full and `receive` while it is empty; each
+/// wakes the tasks waiting on the other side and switches at once if one outranks the
+/// caller. FreeRTOS's `xQueueSend`/`xQueueReceive` with an infinite timeout.
+pub struct Queue<T, const C: usize>(kernel::Queue<T, C>);
+
+impl<T: Copy, const C: usize> Queue<T, C> {
+    pub const fn new() -> Self {
+        Queue(kernel::Queue::new())
+    }
+
+    pub fn send(&self, item: T) {
+        // SAFETY: only tasks send, so current is a task id; interrupts are off.
+        interrupt::free(|_| unsafe {
+            loop {
+                match k().send(&self.0, item) {
+                    Some(switch) => {
+                        if switch {
+                            yield_now();
+                        }
+                        return;
+                    }
+                    None => yield_now(), // full; resumes here once a receive has made room
+                }
+            }
+        })
+    }
+
+    pub fn receive(&self) -> T {
+        // SAFETY: as in `send`.
+        interrupt::free(|_| unsafe {
+            loop {
+                if let Some((item, switch)) = k().receive(&self.0) {
+                    if switch {
+                        yield_now();
+                    }
+                    return item;
+                }
+                yield_now(); // empty; resumes here once a send has woken us
+            }
+        })
     }
 }
 

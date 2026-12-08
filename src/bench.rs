@@ -9,8 +9,8 @@
 //!
 //! A tick interrupt lands in roughly one round in twenty and inflates it, so `min` is
 //! the clean number and `max` shows the tick's cost on top. After each batch `pinger`
-//! also times an uncontended semaphore take + give and mutex lock + unlock (nobody else
-//! wants them, so neither blocks nor switches). The output format is parsed by
+//! also times an uncontended semaphore take + give, mutex lock + unlock and queue send +
+//! receive (nobody else wants them, so none of them blocks or switches). The output format is parsed by
 //! `tools/hil.py`; keep them in sync.
 //!
 //! `--features bench-preempt` measures the other way into a switch, the tick. `spin_a`
@@ -20,7 +20,7 @@
 //! the next D25 edge (the other task's code running): `tools/la.py analyze --preempt`.
 //! Idle plus two tasks, as in the cooperative benchmark, so `pick` does the same work.
 
-use crate::sched::{self, Mutex, Semaphore};
+use crate::sched::{self, Mutex, Queue, Semaphore};
 use crate::uart::Uart0;
 use arduino_hal::pac::TC3;
 use arduino_hal::prelude::*;
@@ -31,6 +31,7 @@ const ROUNDS: u32 = 1000;
 static mut SERIAL: Option<Uart0> = None;
 static SEMAPHORE: Semaphore = Semaphore::new(1);
 static MUTEX: Mutex = Mutex::new();
+static QUEUE: Queue<u16, 4> = Queue::new();
 
 /// SAFETY: call once, before interrupts are enabled.
 pub unsafe fn spawn(serial: Uart0, tc3: TC3) {
@@ -86,22 +87,14 @@ extern "C" fn pinger() -> ! {
             overhead
         )
         .unwrap_infallible();
-        let (mut sem, mut mutex) = (u16::MAX, u16::MAX);
-        for _ in 0..ROUNDS {
-            let start = cycles();
-            SEMAPHORE.take();
-            SEMAPHORE.give();
-            sem = sem.min(cycles().wrapping_sub(start).saturating_sub(overhead));
-            let start = cycles();
-            MUTEX.lock();
-            MUTEX.unlock();
-            mutex = mutex.min(cycles().wrapping_sub(start).saturating_sub(overhead));
-        }
+        let (sem, mutex) = time_locks(overhead);
+        let queue = time_queue(overhead);
         ufmt::uwriteln!(
             &mut serial,
-            "bench: uncontended semaphore take+give min {}, mutex lock+unlock min {} cycles over {} rounds",
+            "bench: uncontended semaphore take+give min {}, mutex lock+unlock min {}, queue send+receive min {} cycles over {} rounds",
             sem,
             mutex,
+            queue,
             ROUNDS
         )
         .unwrap_infallible();
@@ -119,6 +112,40 @@ extern "C" fn pinger() -> ! {
             .unwrap_infallible();
         }
     }
+}
+
+/// Uncontended semaphore take + give and mutex lock + unlock: the minimum over ROUNDS.
+/// Each timing loop sits in a function of its own, so adding one doesn't change the
+/// registers, and so the cycle counts, of the others (a shared loop moved the
+/// semaphore's number from 49 to 56 when the queue's joined it).
+#[inline(never)]
+fn time_locks(overhead: u16) -> (u16, u16) {
+    let (mut sem, mut mutex) = (u16::MAX, u16::MAX);
+    for _ in 0..ROUNDS {
+        let start = cycles();
+        SEMAPHORE.take();
+        SEMAPHORE.give();
+        sem = sem.min(cycles().wrapping_sub(start).saturating_sub(overhead));
+        let start = cycles();
+        MUTEX.lock();
+        MUTEX.unlock();
+        mutex = mutex.min(cycles().wrapping_sub(start).saturating_sub(overhead));
+    }
+    (sem, mutex)
+}
+
+/// Uncontended queue send + receive of a 2-byte item (the start time, so the number
+/// also shows the item came back out).
+#[inline(never)]
+fn time_queue(overhead: u16) -> u16 {
+    let mut queue = u16::MAX;
+    for _ in 0..ROUNDS {
+        let start = cycles();
+        QUEUE.send(start);
+        let item = QUEUE.receive();
+        queue = queue.min(cycles().wrapping_sub(item).saturating_sub(overhead));
+    }
+    queue
 }
 
 extern "C" fn ponger() -> ! {

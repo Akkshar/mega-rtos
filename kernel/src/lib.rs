@@ -1,6 +1,6 @@
 //! mega-rtos's scheduling decisions as plain code over plain data: which task runs next,
-//! the sorted list of sleepers, wait channels, semaphore counts and mutex ownership with
-//! priority inheritance. Nothing here touches registers, interrupts or stacks, so it
+//! the sorted list of sleepers, wait channels, semaphore counts, mutex ownership with
+//! priority inheritance, and message queues. Nothing here touches registers, interrupts or stacks, so it
 //! builds and is unit-tested on a PC (`cargo test`, see the README).
 //!
 //! The firmware's `sched` module keeps one [`Sched`] in a static and calls into it with
@@ -15,6 +15,7 @@
 
 use core::cell::UnsafeCell;
 use core::hint::assert_unchecked;
+use core::mem::MaybeUninit;
 use core::ptr::null;
 
 /// Ends the sleeper list; an unowned mutex's owner.
@@ -378,6 +379,62 @@ impl<const N: usize> Sched<N> {
         self.state[next] = State::Ready;
         next_prio > keep
     }
+
+    /// The current task puts `item` at the back of `q`. `Some(switch)` once it is in,
+    /// with `switch` true if that woke a receiver that outranks the current task, which
+    /// should then switch to it. `None` if `q` is full: the task is now blocked until a
+    /// `receive` makes room, and the caller switches away and calls this again with the
+    /// same item once woken.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and nothing else may touch `q` meanwhile.
+    #[inline(always)]
+    pub unsafe fn send<T: Copy, const C: usize>(&mut self, q: &Queue<T, C>, item: T) -> Option<bool> {
+        unsafe {
+            if !q.try_send(item) {
+                *q.senders.get() += 1;
+                self.block(q.not_full());
+                return None;
+            }
+            Some(self.wake_waiters(&q.receivers))
+        }
+    }
+
+    /// The current task takes the item at the front of `q`. `Some((item, switch))` if
+    /// there was one, with `switch` true if taking it woke a sender that outranks the
+    /// current task. `None` if `q` is empty: the task is now blocked until a `send`, and
+    /// the caller switches away and calls this again once woken.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and nothing else may touch `q` meanwhile.
+    #[inline(always)]
+    pub unsafe fn receive<T: Copy, const C: usize>(&mut self, q: &Queue<T, C>) -> Option<(T, bool)> {
+        unsafe {
+            let Some(item) = q.try_receive() else {
+                *q.receivers.get() += 1;
+                self.block(q.not_empty());
+                return None;
+            };
+            Some((item, self.wake_waiters(&q.senders)))
+        }
+    }
+
+    /// Wakes the tasks counted in `waiters`, which are blocked on the counter's own
+    /// address, and sets the count back to 0, as `give` does. With nobody counted it
+    /// skips the scan over the tasks. True if a woken task outranks the current one.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and nothing else may touch the count meanwhile.
+    #[inline(always)]
+    unsafe fn wake_waiters(&mut self, waiters: &UnsafeCell<u8>) -> bool {
+        unsafe {
+            if *waiters.get() == 0 {
+                return false;
+            }
+            *waiters.get() = 0;
+            self.wake(waiters.get() as *const (), self.current_prio())
+        }
+    }
 }
 
 impl<const N: usize> Default for Sched<N> {
@@ -490,6 +547,114 @@ impl Mutex {
 }
 
 impl Default for Mutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A first-in, first-out queue of up to `C` items, copied in and copied out (FreeRTOS's
+/// queues work the same way). A semaphore says that something happened; a queue also
+/// says what. [`Sched::send`] and [`Sched::receive`] do the blocking: a sender waits
+/// while it is full, a receiver while it is empty. The firmware's `sched::Queue` wraps
+/// them with the switching.
+pub struct Queue<T, const C: usize> {
+    items: UnsafeCell<[MaybeUninit<T>; C]>,
+    /// Where the oldest item is, where the next one goes, and how many there are. Both
+    /// indices wrap by hand: `%` would be a call on the AVR (see `pick`).
+    head: UnsafeCell<u8>,
+    tail: UnsafeCell<u8>,
+    len: UnsafeCell<u8>,
+    /// How many tasks are blocked in `receive` (it was empty) and in `send` (it was
+    /// full). With none, the other side skips its scan over the tasks. Their addresses
+    /// are the two wait channels, so the two kinds of waiter are woken separately.
+    receivers: UnsafeCell<u8>,
+    senders: UnsafeCell<u8>,
+}
+
+// SAFETY: every field is only touched with interrupts off (the `unsafe` methods say so),
+// and items move between tasks, hence `T: Send`.
+unsafe impl<T: Send, const C: usize> Sync for Queue<T, C> {}
+
+impl<T: Copy, const C: usize> Queue<T, C> {
+    pub const fn new() -> Self {
+        const { assert!(C >= 1 && C <= u8::MAX as usize, "a queue holds 1 to 255 items") };
+        Queue {
+            items: UnsafeCell::new([const { MaybeUninit::uninit() }; C]),
+            head: UnsafeCell::new(0),
+            tail: UnsafeCell::new(0),
+            len: UnsafeCell::new(0),
+            receivers: UnsafeCell::new(0),
+            senders: UnsafeCell::new(0),
+        }
+    }
+
+    /// The wait channel of tasks waiting for an item.
+    pub fn not_empty(&self) -> *const () {
+        self.receivers.get() as *const ()
+    }
+
+    /// The wait channel of tasks waiting for room.
+    pub fn not_full(&self) -> *const () {
+        self.senders.get() as *const ()
+    }
+
+    /// Puts `item` at the back, unless the queue is full (false).
+    ///
+    /// # Safety
+    /// Nothing else may touch the queue meanwhile (on the AVR: interrupts off).
+    #[inline(always)]
+    pub unsafe fn try_send(&self, item: T) -> bool {
+        unsafe {
+            if *self.len.get() as usize == C {
+                return false;
+            }
+            let tail = *self.tail.get() as usize;
+            assert_unchecked(tail < C);
+            (*self.items.get())[tail].write(item);
+            *self.tail.get() = if tail + 1 == C { 0 } else { tail as u8 + 1 };
+            *self.len.get() += 1;
+        }
+        true
+    }
+
+    /// Takes the item at the front, if there is one.
+    ///
+    /// # Safety
+    /// Nothing else may touch the queue meanwhile (on the AVR: interrupts off).
+    #[inline(always)]
+    pub unsafe fn try_receive(&self) -> Option<T> {
+        unsafe {
+            if *self.len.get() == 0 {
+                return None;
+            }
+            let head = *self.head.get() as usize;
+            assert_unchecked(head < C);
+            // Written by `try_send`: `len` counts the slots from `head` that hold items.
+            let item = (*self.items.get())[head].assume_init();
+            *self.head.get() = if head + 1 == C { 0 } else { head as u8 + 1 };
+            *self.len.get() -= 1;
+            Some(item)
+        }
+    }
+
+    /// How many items it holds (for tests).
+    ///
+    /// # Safety
+    /// Nothing else may touch the queue meanwhile.
+    pub unsafe fn len(&self) -> u8 {
+        unsafe { *self.len.get() }
+    }
+
+    /// How many tasks wait for an item and for room (for tests).
+    ///
+    /// # Safety
+    /// Nothing else may touch the queue meanwhile.
+    pub unsafe fn waiters(&self) -> (u8, u8) {
+        unsafe { (*self.receivers.get(), *self.senders.get()) }
+    }
+}
+
+impl<T: Copy, const C: usize> Default for Queue<T, C> {
     fn default() -> Self {
         Self::new()
     }

@@ -373,3 +373,102 @@ fn unlocking_someone_elses_mutex_is_caught() {
     lock(&mut s, 1, &m);
     unlock(&mut s, 2, &m);
 }
+
+// --- queues --------------------------------------------------------------------------
+
+/// The current task sends `item`, as the firmware's `Queue::send` does: `Some(switch)`
+/// once it is in, `None` if the queue was full and the task blocked.
+fn send(s: &mut Sched<6>, id: usize, q: &Queue<u16, 3>, item: u16) -> Option<bool> {
+    run(s, id);
+    unsafe { s.send(q, item) }
+}
+
+/// `Some((item, switch))`, or `None` if the queue was empty and the task blocked.
+fn receive(s: &mut Sched<6>, id: usize, q: &Queue<u16, 3>) -> Option<(u16, bool)> {
+    run(s, id);
+    unsafe { s.receive(q) }
+}
+
+#[test]
+fn items_come_out_in_order_across_the_wrap() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let q = Queue::new();
+    let mut out = vec![];
+    // Two in, one out, twice, then one more in: the queue is full, and the next send
+    // has wrapped past the end of the three slots; draining it wraps the front too.
+    for i in 0..2 {
+        assert_eq!(send(&mut s, 1, &q, 2 * i), Some(false));
+        assert_eq!(send(&mut s, 1, &q, 2 * i + 1), Some(false));
+        out.push(receive(&mut s, 2, &q).unwrap().0);
+    }
+    assert_eq!(send(&mut s, 1, &q, 4), Some(false));
+    assert_eq!(unsafe { q.len() }, 3);
+    while unsafe { q.len() } > 0 {
+        out.push(receive(&mut s, 2, &q).unwrap().0);
+    }
+    assert_eq!(out, [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn receive_waits_on_an_empty_queue_and_send_wakes_it() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let q = Queue::new();
+    assert_eq!(receive(&mut s, 2, &q), None, "empty: task 2 waits");
+    assert_eq!((s.state[2], s.waiting_on[2], unsafe { q.waiters() }), (State::Blocked, q.not_empty(), (1, 0)));
+    assert_eq!(send(&mut s, 1, &q, 7), Some(true), "task 2 (priority 3) outranks task 1");
+    assert_eq!((s.state[2], unsafe { q.waiters() }), (State::Ready, (0, 0)));
+    assert_eq!(receive(&mut s, 2, &q), Some((7, false)), "woken, task 2 gets the item");
+}
+
+#[test]
+fn send_waits_on_a_full_queue_and_receive_makes_room() {
+    let mut s = sched([3, 1, 1, 1, 1]);
+    let q = Queue::new();
+    for i in 0..3 {
+        assert_eq!(send(&mut s, 1, &q, i), Some(false));
+    }
+    assert_eq!(send(&mut s, 1, &q, 3), None, "full: task 1 waits, still holding its item");
+    assert_eq!((s.state[1], s.waiting_on[1], unsafe { q.waiters() }), (State::Blocked, q.not_full(), (0, 1)));
+    assert_eq!(receive(&mut s, 2, &q), Some((0, true)), "the oldest item; task 1 (priority 3) outranks task 2");
+    assert_eq!((s.state[1], unsafe { q.waiters() }), (State::Ready, (0, 0)));
+    assert_eq!(send(&mut s, 1, &q, 3), Some(false), "woken, task 1 sends the same item again");
+    let rest: Vec<u16> = (0..3).map(|_| receive(&mut s, 2, &q).unwrap().0).collect();
+    assert_eq!(rest, [1, 2, 3], "nothing lost, nothing out of order");
+}
+
+#[test]
+fn every_waiting_receiver_wakes_and_one_that_finds_it_empty_waits_again() {
+    let mut s = sched([1, 2, 2, 1, 1]);
+    let q = Queue::new();
+    assert_eq!(receive(&mut s, 2, &q), None);
+    assert_eq!(receive(&mut s, 3, &q), None);
+    assert_eq!(unsafe { q.waiters() }, (2, 0));
+    assert_eq!(send(&mut s, 1, &q, 9), Some(true), "both are woken; they outrank task 1");
+    assert_eq!((s.state[2], s.state[3]), (State::Ready, State::Ready));
+    assert_eq!(receive(&mut s, 2, &q), Some((9, false)), "task 2 runs first and takes it");
+    assert_eq!(receive(&mut s, 3, &q), None, "task 3 finds it empty and waits again");
+    assert_eq!(unsafe { q.waiters() }, (1, 0));
+}
+
+#[test]
+fn each_queue_and_each_direction_has_its_own_wait_channel() {
+    let mut s = sched([1, 2, 2, 1, 1]);
+    let (a, b) = (Queue::new(), Queue::new());
+    assert_ne!(a.not_empty(), a.not_full());
+    assert_eq!(receive(&mut s, 2, &a), None);
+    assert_eq!(receive(&mut s, 3, &b), None);
+    assert_eq!(send(&mut s, 1, &b, 5), Some(true), "wakes task 3, which waits on b");
+    assert_eq!((s.state[2], s.state[3]), (State::Blocked, State::Ready));
+}
+
+#[test]
+fn send_with_nobody_waiting_skips_the_scan() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let q = Queue::new();
+    // As with the semaphore: a task blocked on the channel without being counted can't
+    // happen through `receive`; here it shows that `send` doesn't look for one.
+    run(&mut s, 3);
+    unsafe { s.block(q.not_empty()) };
+    assert_eq!(send(&mut s, 1, &q, 1), Some(false));
+    assert_eq!((s.state[3], unsafe { q.len() }), (State::Blocked, 1));
+}

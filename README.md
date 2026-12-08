@@ -207,9 +207,9 @@ Each milestone ends with a number you measured, not just "it works".
 
   | Mode | Gates | Now |
   |---|---|---|
-  | bench | round trip min ≤ 600 cycles, slowest round ≤ 920, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90 | 560, 850, 49, 74 |
+  | bench | round trip min ≤ 600 cycles, slowest round ≤ 920, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110 | 559, 849, 47, 74, 91 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
-  | demo | busy ≤ 2 %, worst wake after a give ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.1 %, 92 µs, 22, 64 µs |
+  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 120 µs, 24, 64 µs |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
   the run. A change that is meant to move a number updates its gate in the same commit, and
@@ -712,6 +712,61 @@ one `ldi` more), and keeping the flag costs `next_task` 4. The preemptive path p
 without getting anything back: 13 cycles (0.83 µs) more from the tick to the next task running.
 Every hil check passes, a 30 s bench run and a 60 s demo run (590 producer → consumer events)
 booted once, and the bench gates came down to 600 and 920 cycles.
+
+## Message queues
+
+A semaphore tells a task that something happened; a queue also tells it what. `sched::Queue<T, C>`
+holds up to `C` items of any `Copy` type, copied in by `send` and out by `receive`, first in, first
+out. `send` waits while the queue is full and `receive` while it is empty: FreeRTOS's `xQueueSend` /
+`xQueueReceive` with an infinite timeout. The decisions live in the
+[kernel crate](#the-kernel-crate) beside the semaphore's, with six new host tests (29 in all).
+
+- **The buffer** is a ring of `C` slots with a head, a tail and a count, all bytes. The indices
+  wrap with a compare, not `%`, which the AVR turns into a call (M6's lesson from `pick`).
+- **Two kinds of waiter.** Receivers wait for an item and senders for room, each kind on its own
+  wait channel: the address of its own waiter count. A send wakes only receivers and a receive only
+  senders, and like the semaphore's `give`, each skips the scan over the tasks when the count says
+  nobody waits. Every waiter of that kind is woken; one that finds the queue empty (or full) again
+  counts itself again.
+- **Tasks only, for now.** An interrupt handler can't wait, so it would need a send that gives up
+  when the queue is full (FreeRTOS's `xQueueSendFromISR`). The UART's receive buffer would be its
+  first user.
+
+**In the demo**, `producer` now sends `consumer` its events through a four-slot queue, instead of
+giving a semaphore and leaving a timestamp in a shared variable. Each event carries a sequence
+number and the time it was sent. Once a second `producer` sends a burst of six instead, two more
+than fit: the fifth `send` finds the queue full and waits, `consumer` (priority 2) runs, and its
+first `receive` wakes `producer` (priority 3), which takes the CPU straight back. The sixth goes the
+same way. `consumer` counts the events that arrive out of sequence, and hil checks that bursts came
+and that the count stayed at 0: a queue that dropped or overwrote an event when full would leave a
+gap. A test build whose `send` dropped the item when the queue was full printed 1, 2, 3 out of
+sequence, one gap per burst, and failed that check and no other.
+
+`consumer` now runs 80 µs after a send (88 µs after the semaphore's give before). The worst case is
+120 µs, every 500 ms: on that tick `blink` wakes too, and with `consumer`'s priority and an earlier
+place in `pick`'s scan, it runs first. Whether the two met used to depend on whether a tick
+boundary fell between their first runs, which moves whenever the image changes. The image before
+the queue escaped it (worst 92 µs); the first queue image didn't, and shifting `blink` by 1 ms took
+its worst case back to 88 µs. Both tasks now count their deadlines from boot, so every image has
+the collision and the gate always sees the worst case.
+
+Measuring the queue showed a weakness in the bench: timing the queue in the same loop as the
+semaphore moved the semaphore from 49 to 56 cycles without touching its code, because the loop's
+registers changed. Each timing loop is now a function of its own (`#[inline(never)]`), and every
+number came out at or below the old one.
+
+| On the board | semaphore before | **queue** |
+|---|---|---|
+| `bench`: uncontended semaphore take + give / mutex lock + unlock | 49 / 74 cycles | **47 / 74** |
+| `bench`: uncontended queue send + receive (a 2-byte item) | – | **91 cycles** |
+| `bench`: yield round trip, min / slowest | 560 / 850 | 559 / 849 |
+| demo: `consumer` runs after the give / send, usually / at worst | 88 / 92 µs | **80 / 120 µs** (above) |
+| demo: busy, ticks/s (15 events a second now, not 10) | 1.07 %, 16 | 1.23 %, 18 |
+| flash: demo | 15 696 B | 17 030 B |
+
+Most of the demo's extra flash is `consumer` (1 096 B now, its line formats five numbers with
+`ufmt` inlined) and `send` for the demo's event type (292 B). All four hil modes pass; the demo has
+12 checks now.
 
 ## Measuring (M6) and testing (M7)
 
