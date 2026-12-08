@@ -54,12 +54,15 @@
 //! slip in between "mark myself sleeping" and "switch away".
 //!
 //! Interrupt handlers can wake tasks too (`wake_from_isr`, used by the UART). If the
-//! woken task outranks the interrupted one, the handler calls `yield_now` itself: the
-//! frame goes on top of the handler's own registers on the interrupted task's stack, and
-//! when that task is resumed it finishes the handler, whose `reti` returns it to wherever
-//! it was interrupted. FreeRTOS's `portYIELD_FROM_ISR` works the same way on AVR. That
-//! is still a `yield_now` resume ending in a `reti`, the shape of the 2026-12-08 crash,
-//! though the handler's own epilogue runs in between; only the demo's UART uses it.
+//! woken task outranks the interrupted one, the handler doesn't switch itself: it asks
+//! for a switch by toggling PE6, and INT6 fires as soon as the handler's `reti` has
+//! returned (after one instruction of the interrupted task, as after every `reti`).
+//! INT6's vector saves the frame exactly as the tick does, so the interrupted task is
+//! suspended with nothing of the handler left on its stack and resumes like any other,
+//! through a `ret`. This is the AVR's stand-in for the Cortex-M's PendSV. Until
+//! 2026-12-08 the handler called `yield_now` itself (FreeRTOS's `portYIELD_FROM_ISR` on
+//! AVR), so the task resumed by finishing the handler and its `reti`: the shape of the
+//! bench reset bug.
 
 use crate::{probe, tick};
 use arduino_hal::pac::CPU;
@@ -185,6 +188,8 @@ pub unsafe fn spawn(id: usize, prio: u8, entry: extern "C" fn() -> !) {
 
 /// Starts the highest-priority task. The boot context (`main`) is never resumed.
 pub fn start() -> ! {
+    #[cfg(not(feature = "bench"))]
+    init_switch_request();
     yield_now();
     unreachable!()
 }
@@ -211,6 +216,53 @@ pub extern "C" fn __vector_17() {
         "sbi 0x02, 4", save_context!(), "call {f}", restore_context!(), "ret",
         f = sym on_tick
     );
+}
+
+/// INT6 (vector 7): the switch request from `wake_from_isr`. Like the tick, it saves
+/// the interrupted task's frame, sets I in the saved SREG, lets `next_task` choose, and
+/// ends in `ret`. The UART vector that asked for it has already raised the awake pin.
+#[cfg(not(feature = "bench"))]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __vector_7() {
+    naked_asm!(save_context!(), "call {f}", restore_context!(), "ret", f = sym on_switch_request);
+}
+
+#[cfg(not(feature = "bench"))]
+extern "C" fn on_switch_request(sp: u16) -> u16 {
+    // SAFETY: as in `on_tick`: the saved SREG byte, and the task had I set.
+    unsafe { *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I };
+    next_task(sp)
+}
+
+/// Sets up INT6 as the switch request. PE6 is free: the Mega board doesn't take it to
+/// a header, and Timer3 runs from the CPU clock, not from its T3 input. An external
+/// interrupt fires on its pin's edges even when the pin is an output, which the
+/// datasheet suggests as a software interrupt. (PE7 would do too, but the CKOUT fuse
+/// can turn it into a clock output.)
+#[cfg(not(feature = "bench"))]
+fn init_switch_request() {
+    // SAFETY: these are the only bits of port E and the external interrupt registers
+    // anything here uses.
+    unsafe {
+        asm!(
+            "sbi 0x0D, 6",   // DDRE: PE6 is an output, low
+            "lds {t}, 0x6A", // EICRB: ISC61:ISC60 = 01, any edge on INT6
+            "andi {t}, 0xCF",
+            "ori {t}, 0x10",
+            "sts 0x6A, {t}",
+            "sbi 0x1C, 6",   // EIFR: drop an edge seen while it was set up
+            "sbi 0x1D, 6",   // EIMSK: enable INT6
+            t = out(reg_upper) _,
+        );
+    }
+}
+
+/// Asks for a switch once the running interrupt handler has returned: writing a 1 to
+/// PINE6 toggles PE6, and the edge sets INT6's flag.
+#[inline(always)]
+unsafe fn request_switch() {
+    unsafe { asm!("sbi 0x0C, 6") };
 }
 
 /// Where `save_context` leaves the saved SREG: `sp` points at the next free byte and
@@ -453,8 +505,8 @@ pub unsafe fn block_on(chan: *const ()) {
 }
 
 /// For interrupt handlers (interrupts are off): wakes the tasks blocked on `chan`, and
-/// if one outranks the interrupted task, switches to it right away (see the top of this
-/// file for how a switch from inside a handler works).
+/// if one outranks the interrupted task, asks for a switch as soon as the handler has
+/// returned (see the top of this file).
 pub unsafe fn wake_from_isr(chan: *const ()) {
     unsafe {
         let k = k();
@@ -466,7 +518,7 @@ pub unsafe fn wake_from_isr(chan: *const ()) {
             // The CPU may have been idle in a stretched tick period. The woken task needs
             // the right time and its 1 ms ticks, so end the stretch at the next ms.
             tick::cut_stretch();
-            yield_now();
+            request_switch();
         }
     }
 }

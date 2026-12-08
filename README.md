@@ -336,12 +336,36 @@ and `wake(chan)` makes every task waiting on it Ready, like Unix's `sleep`/`wake
 waits on its own address and the UART on its buffers', so one mechanism serves both.
 
 `wake_from_isr` is the interrupt side. If a task it woke outranks the one the interrupt landed in,
-the handler calls `yield_now` itself (FreeRTOS's `portYIELD_FROM_ISR`). The switch frame goes on
-the interrupted task's stack, on top of the registers the handler saved, and when that task is
-picked again it returns through the rest of the handler and its `reti`. Both together take about
-80 B, which is why `STACK_SIZE` went from 256 to 320 B. That is now the one place where a resumed
-task goes through a `reti`, the shape of [the bench reset bug](#the-bench-reset-bug), though the
-handler's own epilogue runs in between. Only the demo's UART does it.
+the handler first called `yield_now` itself (FreeRTOS's `portYIELD_FROM_ISR`). The switch frame
+went on the interrupted task's stack, on top of the registers the handler saved, and when that task
+was picked again it returned through the rest of the handler and its `reti`. Both together take
+about 80 B, which is why `STACK_SIZE` went from 256 to 320 B.
+
+That resume through a `reti` is the shape of [the bench reset bug](#the-bench-reset-bug), so since
+2026-12-08 the handler asks for the switch instead of making it: it writes a 1 to PINE6, which
+toggles PE6, and INT6 is set to fire on any edge. PE6 isn't taken to a header on the Mega, and an
+external interrupt fires on its pin's edges even when the pin is an output (the datasheet suggests
+it as a software interrupt). The AVR always runs one instruction after a `reti` before it takes
+the next interrupt, so INT6 comes in right after the handler has returned, and its vector does
+what the tick's does: save the frame, set I in the saved SREG, `next_task`, restore, `ret`. Nothing
+of the handler is left on the suspended task's stack, and every task now resumes through a `ret`.
+It is the AVR's stand-in for the Cortex-M's PendSV. If that one instruction is a `cli` that opens
+a critical section, INT6 waits until the task turns interrupts back on, so the switch never lands
+inside one. (PE7 and
+INT7 would work too, but the CKOUT fuse can turn PE7 into a clock output.)
+
+| Demo, same commit, with and without the switch request | `yield_now` in the handler | INT6 |
+|---|---|---|
+| receive interrupt → `shell` chosen, median of 6 keys | 47.5 µs | 53.0 µs |
+| transmit interrupt (room again) → `shell` chosen, median of 18 | 47.9 µs | 53.5 µs |
+| idle's deepest stack | 85 B | 56 B |
+| CPU awake, analyser, 2 s | 0.73 % | 0.73 % |
+| flash | 14 876 B | 15 078 B |
+
+The 5.5 µs is the handler's epilogue and `reti`, one instruction of the interrupted task and a
+second interrupt entry, all before the switch that used to start inside the handler. A switch from
+an interrupt is rare (a key, or room in the transmit buffer during a long print), so the CPU's
+awake time doesn't change. The flash is a second copy of the 70 pushes and pops.
 
 ### Cutting a stretch short
 
@@ -570,10 +594,10 @@ of them in 24 s and no restarts in 3 × 14 s. The handler is one call level shor
 `bench-preempt` tick → next task running went from 29.33 to 29.0 µs, and the ISR toggles D22 9.0 µs
 after the edge.
 
-One instance of the shape remains: an interrupt handler that wakes a higher-priority task calls
-`yield_now` inside the handler (`wake_from_isr`), and the interrupted task later resumes through
-the rest of the handler and its compiler-generated `reti`. Only the demo's UART does that, with the
-handler's epilogue between the switch and the `reti`.
+One instance of the shape was left: the UART handlers called `yield_now` inside the handler when
+they woke a higher-priority task, so the interrupted task later resumed through the rest of the
+handler and its compiler-generated `reti`. They now ask for the switch through a software
+interrupt instead ([Waking a task from an interrupt](#waking-a-task-from-an-interrupt)).
 
 **Catching it next time.** Every hil mode now checks that the board booted exactly once. Run
 against the buggy bench image, it fails on that check alone: every number on the serial port was
