@@ -30,8 +30,8 @@
 //!   r1 … r31        31
 //!   RAMPZ, EIND     2          extended address bits for flash reads / indirect calls
 //!
-//! Both ways into a switch build that same frame, and both leave it the same way:
-//! restore SREG, then `ret`. Either can resume a task the other one suspended.
+//! Every way into a switch builds that same frame, and every one leaves it the same
+//! way: restore SREG, then `ret`. Any of them can resume a task another one suspended.
 //!
 //! - `yield_now()`: the task calls it; the frame's return address is the caller.
 //! - the tick ISR: `__vector_17` saves the frame itself, so its return address is the
@@ -39,6 +39,7 @@
 //!   so the SREG it saved has I clear; `on_tick` sets I in that saved copy, because the
 //!   task had interrupts on (or the tick couldn't have fired). Restoring SREG gives the
 //!   task its interrupts back, and the handler ends in `ret`, never `reti`.
+//! - INT6, the switch request from interrupt handlers (below): the same as the tick.
 //!
 //! Until 2026-12-08 the handler was FreeRTOS's AVR arrangement: `call preempt; reti`,
 //! so a preempted task resumed through `yield_now`'s `ret` into that `reti`. On this
