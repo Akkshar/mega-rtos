@@ -32,14 +32,15 @@ STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
 # the same on every run, so the margins can be tight. A change that is meant to move a
 # number updates its gate in the same commit. Override one with --gate NAME=VALUE.
 GATES = {
-    # bench: yield_now() round trip between two tasks. 674 now; 802 before the range
-    # loops in pick(), 1 464 before the `% TASKS` fix.
+    # bench: yield_now() round trip between two tasks. 664 now (674 before the scheduler
+    # state moved into the kernel crate); 802 before the range loops in pick(), 1 464
+    # before the `% TASKS` fix.
     "round_trip_min_cycles": 720,
-    # bench: the slowest round in a report, the one the tick interrupt lands in. 964 now.
+    # bench: the slowest round in a report, the one the tick interrupt lands in. 950 now.
     "round_trip_max_cycles": 1050,
-    # bench: uncontended semaphore take + give, 106 now.
+    # bench: uncontended semaphore take + give, 109 now.
     "semaphore_cycles": 120,
-    # bench: uncontended mutex lock + unlock, 75 now; 154 without the waiter count's fast path.
+    # bench: uncontended mutex lock + unlock, 74 now; 154 without the waiter count's fast path.
     "mutex_cycles": 90,
     # demo: consumer's worst wake-up after the producer's give, 96 us now.
     "wake_latency_us": 150,
@@ -54,6 +55,12 @@ GATES = {
     # now, medium's 20 ms inside it). A lower bound: this one checks the scenario.
     "semaphore_wait_us_min": 15000,
 }
+
+# Every image prints this first (src/main.rs). Two in one capture mean the board
+# restarted while it ran. That was all the bench reset bug (README) showed on the serial
+# port: bench lines kept coming, between banners, and some banners came out garbled
+# ("0 tasks, 161 ms slices, UART 16842751 baud"), so only the fixed text is matched.
+BANNER = re.compile(r"\d+ tasks, \d+ ms slices")
 
 TASK_NAMES = ["idle", "report", "blink", "consumer", "producer", "shell"]
 REPORT = re.compile(
@@ -124,6 +131,14 @@ def capture(port, baud, seconds, key_after_reports=None):
         sys.exit(2)
 
 
+def booted(lines, image):
+    """The checks every mode shares: `image`'s banner is there, and the board didn't restart."""
+    return {
+        "banner": any(f"mega-rtos {image}" in l for l in lines),
+        "booted once (no restarts)": sum(bool(BANNER.search(l)) for l in lines) == 1,
+    }
+
+
 def parse_top(lines):
     """The first top table in the log: {"ms": interval, "rows": {name: {...}}}, or None."""
     for i, line in enumerate(lines):
@@ -165,7 +180,7 @@ def check_demo(lines, gates=GATES):
         "wake_latency_us_worst": int(events[-1].group(3)) if events else None,
     }
     checks = {
-        "banner": any("mega-rtos M5 demo" in l for l in lines),
+        **booted(lines, "M5 demo"),
         "at least 3 reports": len(reports) >= 3,
         "events arrive (~10/s)": metrics["events"] >= 10,
         f"busy <= {max_busy}%": metrics["busy_pct_max"] is not None and metrics["busy_pct_max"] <= max_busy,
@@ -203,7 +218,7 @@ def check_bench(lines, gates=GATES):
     }
     g = gates
     checks = {
-        "banner": any("mega-rtos bench" in l for l in lines),
+        **booted(lines, "bench"),
         "at least 2 bench lines": len(rows) >= 2,
         f"round trip min <= {g['round_trip_min_cycles']} cycles": bool(mins)
         and min(mins) <= g["round_trip_min_cycles"],
@@ -220,7 +235,7 @@ def check_bench(lines, gates=GATES):
 def check_preempt(lines):
     """The bench-preempt build prints only its banner: its tasks spin without yielding,
     and the switch timing comes from the logic analyser (la.py analyze --preempt)."""
-    return {}, {"banner": any("mega-rtos bench-preempt" in l for l in lines)}
+    return {}, booted(lines, "bench-preempt")
 
 
 def check_inversion(lines, gates=GATES):
@@ -237,7 +252,7 @@ def check_inversion(lines, gates=GATES):
         "low_prio_mutex": sorted({int(m[6]) for m in rows}),
     }
     checks = {
-        "banner": any("mega-rtos inversion" in l for l in lines),
+        **booted(lines, "inversion"),
         "at least 2 inversion lines": len(rows) >= 2,
         # Without inheritance medium's 20 ms lands in high's wait. If it doesn't, the
         # scenario isn't showing what it is meant to.

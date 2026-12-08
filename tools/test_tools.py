@@ -188,6 +188,22 @@ class TestHilParsers(unittest.TestCase):
         _, checks = hil.check_demo(DEMO_LOG.replace("busy 0.43%", "busy 2.50%").splitlines())
         self.assertFalse(checks["busy <= 2.0%"])  # M6, with the 1 ms tick and the blocking UART
 
+    def test_a_restart_fails_every_mode(self):
+        # The bench reset bug (README): the board restarted about once a second and the
+        # bench lines kept coming between the banners, some of which came out garbled.
+        garbled = "0 tasks, 161 ms slices, UART 16842751 baud (UBRR0=0)"
+        lines = BENCH_LOG.splitlines()
+        _, checks = hil.check_bench(lines + [garbled] + lines[1:])
+        self.assertFalse(checks["booted once (no restarts)"])
+        self.assertTrue(checks["round trip min <= 720 cycles"])  # the numbers alone look fine
+        for check, log in ((hil.check_demo, DEMO_LOG), (hil.check_inversion, INVERSION_LOG)):
+            lines = log.splitlines()
+            _, checks = check(lines + lines)
+            self.assertFalse(checks["booted once (no restarts)"], check.__name__)
+        banner = "mega-rtos bench-preempt: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)"
+        _, checks = hil.check_preempt([banner, banner])
+        self.assertFalse(checks["booted once (no restarts)"])
+
     def test_gate_override(self):
         gates = dict(hil.GATES, mutex_cycles=70)
         _, checks = hil.check_bench(BENCH_LOG.splitlines(), gates)
@@ -209,7 +225,7 @@ class TestHilParsers(unittest.TestCase):
 
     def test_preempt(self):
         _, checks = hil.check_preempt(["mega-rtos bench-preempt: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)"])
-        self.assertTrue(checks["banner"])
+        self.assertTrue(all(checks.values()), checks)
         _, checks = hil.check_preempt(BENCH_LOG.splitlines())
         self.assertFalse(checks["banner"])
 
