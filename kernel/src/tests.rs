@@ -472,3 +472,56 @@ fn send_with_nobody_waiting_skips_the_scan() {
     assert_eq!(send(&mut s, 1, &q, 1), Some(false));
     assert_eq!((s.state[3], unsafe { q.len() }), (State::Blocked, 1));
 }
+
+// --- sending from an interrupt -----------------------------------------------------------
+
+/// An interrupt that lands while task `id` runs sends `item`, as the UART's receive
+/// interrupt does (the firmware's `Queue::send_from_isr`): it wakes the receivers if
+/// `send_from_isr` says some wait. `Some(switch)`, or `None` if the queue was full and
+/// the item dropped.
+fn send_from_isr(s: &mut Sched<6>, id: usize, q: &Queue<u16, 3>, item: u16) -> Option<bool> {
+    run(s, id);
+    let wake = unsafe { s.send_from_isr(q, item) }?;
+    Some(wake && s.wake_from_isr(q.not_empty()))
+}
+
+#[test]
+fn send_from_isr_wakes_the_receiver_and_compares_it_with_the_interrupted_task() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let q = Queue::new();
+    assert_eq!(send_from_isr(&mut s, 1, &q, 1), Some(false), "nobody waits: no scan, no switch");
+    assert_eq!(receive(&mut s, 2, &q), Some((1, false)));
+    assert_eq!(receive(&mut s, 2, &q), None, "empty: task 2 (priority 2) waits");
+    assert_eq!(send_from_isr(&mut s, 1, &q, 2), Some(true), "lands in task 1 (priority 1): switch");
+    assert_eq!((s.state[2], unsafe { q.waiters() }), (State::Ready, (0, 0)));
+    assert_eq!(receive(&mut s, 2, &q), Some((2, false)));
+    assert_eq!(receive(&mut s, 2, &q), None);
+    assert_eq!(send_from_isr(&mut s, 3, &q, 3), Some(false), "lands in task 3 (priority 3): no switch");
+    assert_eq!(s.state[2], State::Ready, "but task 2 is woken all the same");
+    assert_eq!((s.current, s.state[3]), (3, State::Ready), "and the interrupted task is left alone");
+}
+
+#[test]
+fn send_from_isr_drops_the_item_when_full_and_blocks_nobody() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let q = Queue::new();
+    for i in 0..3 {
+        assert_eq!(send_from_isr(&mut s, 1, &q, i), Some(false));
+    }
+    // A task's `send` would now block the sender. An interrupt has no task of its own:
+    // blocking `current` would stop whichever task it landed in.
+    assert_eq!(send_from_isr(&mut s, 1, &q, 3), None, "full: dropped");
+    assert_eq!((s.state[1], s.waiting_on[1], unsafe { q.waiters() }), (State::Ready, null(), (0, 0)));
+    let out: Vec<u16> = (0..3).map(|_| receive(&mut s, 2, &q).unwrap().0).collect();
+    assert_eq!(out, [0, 1, 2], "the three that fitted, in order; the newest was the one dropped");
+}
+
+#[test]
+fn send_from_isr_before_the_first_switch_wakes_but_never_asks_for_one() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    let q = Queue::new();
+    assert_eq!(receive(&mut s, 2, &q), None);
+    // The boot context (id 6): no task's priority to compare with.
+    assert_eq!(send_from_isr(&mut s, 6, &q, 4), Some(false));
+    assert_eq!(s.state[2], State::Ready);
+}

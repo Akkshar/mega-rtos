@@ -9,7 +9,7 @@
 //! | 3  | consumer | 2    | receives EVENTS: checks the order, times the wake-up   |
 //! | 4  | producer | 3    | every 100 ms sends a timestamped event; once a second  |
 //! |    |          |      | a burst of BURST instead, more than EVENTS holds       |
-//! | 5  | shell    | 2    | waits for a key: `t` prints `top`, `h` the help        |
+//! | 5  | shell    | 2    | receives keys from the UART's queue: `t` prints `top`  |
 //!
 //! `report`, `consumer` and `shell` all print, so the UART sits behind SERIAL_LOCK, a
 //! mutex: while `consumer` or `shell` (priority 2) waits for it, `report` (priority 1)
@@ -239,8 +239,14 @@ extern "C" fn shell() -> ! {
                             .unwrap_infallible()
                     });
                 }
+                // hil.py sends `t` with spaces behind it, more than the receive queue
+                // holds while this task prints: the rest must be dropped, not waited for.
+                let (bytes, dropped) = uart::rx_counts();
+                with_serial(|s| {
+                    uwriteln!(s, "rx: {} bytes, {} dropped (queue full)", bytes, dropped).unwrap_infallible()
+                });
             }
-            b'\r' | b'\n' => {}
+            b' ' | b'\r' | b'\n' => {}
             _ => with_serial(|s| uwriteln!(s, "keys: t = top, h = help").unwrap_infallible()),
         }
     }

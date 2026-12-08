@@ -25,6 +25,7 @@ top: t=2035 ms, CPU over the last 2034 ms
   4 producer  3 sleeping      0.05   80 B
   5 shell     2 running       0.00  219 B
 key: shell ran 64 us after the receive interrupt (worst 64 us)
+rx: 24 bytes, 7 dropped (queue full)
   event 20: woke 120 us after send (worst 120 us), 6 in bursts, 0 out of sequence
 t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 219 B
 """
@@ -177,6 +178,18 @@ class TestHilParsers(unittest.TestCase):
         self.assertFalse(checks["key wake latency <= 100 us"])
         _, checks = hil.check_demo([l for l in DEMO_LOG.splitlines() if not l.startswith("key:")])
         self.assertFalse(checks["key wake latency <= 100 us"])
+
+    def test_demo_receive_queue(self):
+        name = "receive queue: a 24-byte burst keeps 17, drops 7"
+        metrics, checks = hil.check_demo(DEMO_LOG.splitlines())
+        self.assertEqual((metrics["rx_bytes"], metrics["rx_dropped"]), (24, 7))
+        self.assertTrue(checks[name])
+        # A receive buffer that overwrote its oldest bytes when full would drop none.
+        for printed in ("24 bytes, 0 dropped", "24 bytes, 8 dropped", "23 bytes, 6 dropped"):
+            _, checks = hil.check_demo(DEMO_LOG.replace("24 bytes, 7 dropped", printed).splitlines())
+            self.assertFalse(checks[name], printed)
+        _, checks = hil.check_demo([l for l in DEMO_LOG.splitlines() if not l.startswith("rx:")])
+        self.assertFalse(checks[name])
 
     def test_demo_queue_check(self):
         name = "queue: bursts overfill it, nothing lost or reordered"

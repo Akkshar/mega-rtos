@@ -13,9 +13,11 @@
 //! In the demo both directions are interrupt-driven. Writes go into a 128-byte ring
 //! buffer that the "data register empty" interrupt drains one byte at a time (the
 //! USART holds only one byte besides the one it is shifting out, and the ATmega2560 has
-//! no DMA). Received bytes land in a 16-byte buffer that `read_byte` takes from. A task
-//! that finds the transmit buffer full or the receive buffer empty blocks instead of
-//! spinning, and the interrupt wakes it (`sched::wake_from_isr`). The benchmarks keep
+//! no DMA). A task that finds it full blocks instead of spinning, and the interrupt
+//! wakes it (`sched::wake_from_isr`) once half of it is free. Received bytes go through
+//! a 16-slot `sched::Queue`: the receive interrupt sends each one with
+//! `Queue::send_from_isr`, which never waits (a byte that finds the queue full is
+//! dropped and counted), and `read_byte` is the queue's `receive`. The benchmarks keep
 //! the polled version, so no UART interrupt lands in a switch they measure.
 
 use arduino_hal::pac::USART0;
@@ -101,14 +103,15 @@ const fn ubrr_for(baud: u32) -> u16 {
     ((F_CPU + 4 * baud) / (8 * baud) - 1) as u16
 }
 
-// The ring buffers. The indices are free-running u8s: the fill level is head − tail
+// The transmit ring. The indices are free-running u8s: the fill level is head − tail
 // (wrapping), and `% SIZE` (a power of two, so just a mask) picks the slot. All of this
 // is touched only with interrupts off: by tasks inside `interrupt::free`, and by the
 // handlers.
 #[cfg(not(feature = "bench"))]
 const TX_SIZE: usize = 128;
+/// Received bytes the queue holds (tools/hil.py's RX_SLOTS).
 #[cfg(not(feature = "bench"))]
-const RX_SIZE: usize = 16;
+const RX_SLOTS: usize = 16;
 #[cfg(not(feature = "bench"))]
 static mut TX: [u8; TX_SIZE] = [0; TX_SIZE];
 #[cfg(not(feature = "bench"))]
@@ -118,14 +121,15 @@ static mut TX_TAIL: u8 = 0;
 /// A writer is blocked on a full buffer.
 #[cfg(not(feature = "bench"))]
 static mut TX_WAITING: bool = false;
+/// Received bytes, from the receive interrupt to `read_byte`.
 #[cfg(not(feature = "bench"))]
-static mut RX: [u8; RX_SIZE] = [0; RX_SIZE];
+static RX: sched::Queue<u8, RX_SLOTS> = sched::Queue::new();
+/// Bytes the receive interrupt has taken from the USART, and those it dropped because
+/// the queue was full (both wrap). Only the handler writes them.
 #[cfg(not(feature = "bench"))]
-static mut RX_HEAD: u8 = 0;
+static mut RX_BYTES: u16 = 0;
 #[cfg(not(feature = "bench"))]
-static mut RX_TAIL: u8 = 0;
-#[cfg(not(feature = "bench"))]
-static mut RX_WAITING: bool = false;
+static mut RX_DROPPED: u16 = 0;
 /// When `on_rx` last woke a reader blocked in `read_byte` (see `take_rx_wake`).
 #[cfg(not(feature = "bench"))]
 static mut RX_WOKE_AT: Option<crate::tick::Stamp> = None;
@@ -149,15 +153,13 @@ fn interrupts_enabled() -> bool {
 /// Takes the next received byte, blocking until one arrives.
 #[cfg(not(feature = "bench"))]
 pub fn read_byte() -> u8 {
-    interrupt::free(|_| unsafe {
-        while RX_HEAD == RX_TAIL {
-            RX_WAITING = true;
-            sched::block_on(chan(&raw const RX)); // `on_rx` wakes us
-        }
-        let byte = RX[RX_TAIL as usize % RX_SIZE];
-        RX_TAIL = RX_TAIL.wrapping_add(1);
-        byte
-    })
+    RX.receive() // `on_rx` sends, and wakes us if we wait
+}
+
+/// Bytes received so far and bytes dropped because the queue was full (both wrap).
+#[cfg(not(feature = "bench"))]
+pub fn rx_counts() -> (u16, u16) {
+    interrupt::free(|_| unsafe { (RX_BYTES, RX_DROPPED) })
 }
 
 /// When the receive interrupt last woke a reader blocked in `read_byte`, once: the next
@@ -195,16 +197,18 @@ pub extern "C" fn __vector_26() {
 extern "avr-interrupt" fn on_rx() {
     unsafe {
         INTERRUPTS = INTERRUPTS.wrapping_add(1);
-        // Reading UDR0 clears the interrupt. A byte that finds the buffer full is lost.
-        let byte = USART0::steal().udr0().read().bits();
-        if (RX_HEAD.wrapping_sub(RX_TAIL) as usize) < RX_SIZE {
-            RX[RX_HEAD as usize % RX_SIZE] = byte;
-            RX_HEAD = RX_HEAD.wrapping_add(1);
-        }
-        if RX_WAITING {
-            RX_WAITING = false;
+        RX_BYTES = RX_BYTES.wrapping_add(1);
+        // A reader only waits on an empty queue, so this byte will wake it: stamp the
+        // time first, as before the queue (`send_from_isr` may cut a tick stretch).
+        if RX.receiver_waiting() {
             RX_WOKE_AT = Some(crate::tick::stamp());
-            sched::wake_from_isr(chan(&raw const RX));
+        }
+        // Reading UDR0 clears the interrupt. Only after the stamp: a byte read before the
+        // call would have to survive it in a callee-saved register, one more push and pop.
+        let byte = USART0::steal().udr0().read().bits();
+        // A handler can't wait for room: a byte that finds the queue full is dropped.
+        if !RX.send_from_isr(byte) {
+            RX_DROPPED = RX_DROPPED.wrapping_add(1);
         }
     }
 }

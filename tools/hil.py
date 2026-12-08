@@ -29,6 +29,12 @@ import guard
 STACK_SIZE = 320  # sched.rs
 GUARD = 4  # sched.rs: the bottom bytes of each stack that `next_task` checks
 STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
+RX_SLOTS = 16  # uart.rs: the receive queue's slots
+# What the demo run types: `t`, which the shell answers with `top`, and spaces it ignores.
+# The spaces arrive in 4 ms while the shell prints `top` for about 50 ms, so the queue
+# fills behind the `t` (already taken out) and the receive interrupt, which can't wait
+# for room, must drop the rest: 23 - 16 = 7.
+KEY_BURST = b"t" + b" " * 23
 
 # Performance gates: each is what the board measures now plus a small margin, so a run
 # that crosses one means the code got slower. The cycle counts come from Timer3 and are
@@ -52,14 +58,15 @@ GATES = {
     # demo: consumer's worst wake-up after the producer's send, 120 us now: on the ticks
     # `blink` (same priority, runs first) wakes on too. 80 us on the others.
     "wake_latency_us": 150,
-    # demo: the receive interrupt that `t` raises -> the shell running, 64 us now. The
+    # demo: the receive interrupt that `t` raises -> the shell running, 68 us now (64 before
+    # the receive queue: one step of the 4 us stamp). The
     # interrupt asks for the switch through INT6; without it the shell would wait for
     # the next tick that switches, milliseconds later.
     "key_latency_us": 100,
-    # demo: CPU busy in the busiest second after start-up, 1.23 % now (1.07 % before the
-    # producer's bursts).
+    # demo: CPU busy in the busiest second after start-up, 1.28 % now (1.07 % before the
+    # producer's bursts, 1.24 % before the 24-byte key burst).
     "busy_pct": 2.0,
-    # demo: tick interrupts per second, 18 now (24 in the second the shell prints `top`);
+    # demo: tick interrupts per second, 18 now (26 in the second the shell prints `top`);
     # 1 000 before tickless idle.
     "ticks_per_s": 30,
     # inversion: high's wait for the mutex, 2 176 us now (low's last 2 ms of work).
@@ -83,6 +90,7 @@ REPORT = re.compile(
 TOP = re.compile(r"top: t=(\d+) ms, CPU over the last (\d+) ms")
 TOP_ROW = re.compile(r"^\s+(\d) (\w+)\s+(\d+) (\w+)\s+(\d+)\.(\d\d)\s+(\d+) B$")
 KEY = re.compile(r"key: shell ran (\d+) us after the receive interrupt")
+RX = re.compile(r"rx: (\d+) bytes, (\d+) dropped \(queue full\)")
 EVENT = re.compile(
     r"event (\d+): woke (\d+) us after send \(worst (\d+) us\), (\d+) in bursts, (\d+) out of sequence"
 )
@@ -186,6 +194,7 @@ def check_demo(lines, gates=GATES):
     reports = [m for m in map(REPORT.search, lines) if m]
     events = [m for m in map(EVENT.search, lines) if m]
     top = parse_top(lines)
+    rx = next((m for m in map(RX.search, lines) if m), None)
     # The first report covers the start-up second, so judge the steady state after it.
     steady = reports[1:]
     metrics = {
@@ -205,7 +214,10 @@ def check_demo(lines, gates=GATES):
         "events_in_bursts": int(events[-1].group(4)) if events else 0,
         "events_out_of_sequence": int(events[-1].group(5)) if events else None,
         "key_latency_us": [int(m[1]) for m in map(KEY.search, lines) if m],
+        "rx_bytes": int(rx[1]) if rx else None,
+        "rx_dropped": int(rx[2]) if rx else None,
     }
+    burst, dropped = len(KEY_BURST), len(KEY_BURST) - 1 - RX_SLOTS
     checks = {
         **booted(lines, "M5 demo"),
         "at least 3 reports": len(reports) >= 3,
@@ -230,6 +242,10 @@ def check_demo(lines, gates=GATES):
         and abs(sum(r["cpu_pct"] for r in top["rows"].values()) - 100) <= 1,
         f"key wake latency <= {gates['key_latency_us']} us": bool(metrics["key_latency_us"])
         and max(metrics["key_latency_us"]) <= gates["key_latency_us"],
+        # The receive interrupt sends each byte with send_from_isr, which never waits: of
+        # the burst, the key and RX_SLOTS spaces fit, the rest is dropped and counted.
+        f"receive queue: a {burst}-byte burst keeps {burst - dropped}, drops {dropped}":
+        (metrics["rx_bytes"], metrics["rx_dropped"]) == (burst, dropped),
     }
     return metrics, checks
 
@@ -355,7 +371,7 @@ def main():
     guard.check(args.force)
     if not args.no_flash:
         flash(args.port, args.elf)
-    lines = capture(args.port, args.baud, args.seconds, (2, b"t") if args.mode == "demo" else None)
+    lines = capture(args.port, args.baud, args.seconds, (2, KEY_BURST) if args.mode == "demo" else None)
     if args.log:
         Path(args.log).write_text("\n".join(lines) + "\n", encoding="utf-8")
 

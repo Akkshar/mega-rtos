@@ -1,7 +1,8 @@
 //! mega-rtos's scheduling decisions as plain code over plain data: which task runs next,
 //! the sorted list of sleepers, wait channels, semaphore counts, mutex ownership with
-//! priority inheritance, and message queues. Nothing here touches registers, interrupts or stacks, so it
-//! builds and is unit-tested on a PC (`cargo test`, see the README).
+//! priority inheritance, and message queues (with a send for interrupt handlers).
+//! Nothing here touches registers, interrupts or stacks, so it builds and is unit-tested
+//! on a PC (`cargo test`, see the README).
 //!
 //! The firmware's `sched` module keeps one [`Sched`] in a static and calls into it with
 //! interrupts off. It does the mechanism itself: critical sections, saving and restoring
@@ -419,6 +420,46 @@ impl<const N: usize> Sched<N> {
         }
     }
 
+    /// For interrupt handlers: puts `item` at the back of `q` without ever waiting
+    /// (FreeRTOS's `xQueueSendFromISR`). An interrupt is not a task. It can't block, and
+    /// `current` is whichever task it happened to interrupt, so unlike `send` this never
+    /// marks `current` as anything. `None` if `q` is full: the item is dropped and nothing
+    /// changes. `Some(wake)` once it is in, with `wake` true if receivers were waiting.
+    /// They are no longer counted, and the handler wakes them with
+    /// `wake_from_isr(q.not_empty())`, which says whether to ask for a switch.
+    ///
+    /// The wake is left to the caller so that it can run out of line: an interrupt handler
+    /// saves every register it uses on every run, and the scan over the tasks needs six
+    /// more than the rest of the UART's receive handler. Inlined there, they cost 24
+    /// cycles on every byte; behind a call, only on the bytes that wake somebody.
+    ///
+    /// # Safety
+    /// Nothing else may touch `q` meanwhile (on the AVR: interrupts off, as in a handler).
+    #[inline(always)]
+    pub unsafe fn send_from_isr<T: Copy, const C: usize>(&mut self, q: &Queue<T, C>, item: T) -> Option<bool> {
+        unsafe {
+            if !q.try_send(item) {
+                return None;
+            }
+            if *q.receivers.get() == 0 {
+                return Some(false);
+            }
+            *q.receivers.get() = 0;
+            Some(true)
+        }
+    }
+
+    /// For interrupt handlers: makes every task blocked on `chan` Ready. True if one of
+    /// them outranks the task the interrupt landed in (FreeRTOS's
+    /// `pxHigherPriorityTaskWoken`), so the handler should ask for a switch. Before the
+    /// first switch (`current == N`) never: starting the scheduler picks the best task
+    /// anyway.
+    #[inline(always)]
+    pub fn wake_from_isr(&mut self, chan: *const ()) -> bool {
+        let interrupted = if self.current < N { self.prio[self.current] } else { u8::MAX };
+        self.wake(chan, interrupted)
+    }
+
     /// Wakes the tasks counted in `waiters`, which are blocked on the counter's own
     /// address, and sets the count back to 0, as `give` does. With nobody counted it
     /// skips the scan over the tasks. True if a woken task outranks the current one.
@@ -645,10 +686,12 @@ impl<T: Copy, const C: usize> Queue<T, C> {
         unsafe { *self.len.get() }
     }
 
-    /// How many tasks wait for an item and for room (for tests).
+    /// How many tasks wait for an item and for room (for tests, and for the UART's
+    /// receive interrupt, which stamps the time when it is about to wake a reader).
     ///
     /// # Safety
     /// Nothing else may touch the queue meanwhile.
+    #[inline(always)]
     pub unsafe fn waiters(&self) -> (u8, u8) {
         unsafe { (*self.receivers.get(), *self.senders.get()) }
     }

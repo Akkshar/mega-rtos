@@ -70,8 +70,8 @@
 //! is switched back in it is still inside its critical section, and the tick can't
 //! slip in between "mark myself sleeping" and "switch away".
 //!
-//! Interrupt handlers can wake tasks too (`wake_from_isr`, used by the UART). If the
-//! woken task outranks the interrupted one, the handler doesn't switch itself: it asks
+//! Interrupt handlers can wake tasks too: `wake_from_isr` (the UART's transmit side) and
+//! `Queue::send_from_isr` (its receive side). If the woken task outranks the interrupted one, the handler doesn't switch itself: it asks
 //! for a switch by toggling PE6, and INT6 fires as soon as the handler's `reti` has
 //! returned (after one instruction of the interrupted task, as after every `reti`).
 //! INT6's vector saves the frame exactly as the tick does, so the interrupted task is
@@ -707,6 +707,35 @@ impl<T: Copy, const C: usize> Queue<T, C> {
             }
         })
     }
+
+    /// For interrupt handlers (interrupts are off): puts `item` at the back without
+    /// waiting, FreeRTOS's `xQueueSendFromISR`. False if the queue was full: the item is
+    /// dropped, because a handler can't wait for room (`send` would block whichever task
+    /// the interrupt landed in). If the item wakes a receiver that outranks the interrupted
+    /// task, the switch is requested for when the handler returns, as in `wake_from_isr`.
+    // Only the demo's UART receives by interrupt; the bench keeps the polled UART.
+    #[cfg_attr(feature = "bench", allow(dead_code))]
+    #[inline(always)]
+    pub unsafe fn send_from_isr(&self, item: T) -> bool {
+        unsafe {
+            match k().send_from_isr(&self.0, item) {
+                None => false,
+                Some(wake) => {
+                    if wake {
+                        wake_from_isr(self.0.not_empty()); // a call: see `wake_from_isr`
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    /// Whether a task is blocked in `receive`, waiting for an item. Interrupts off.
+    #[cfg_attr(feature = "bench", allow(dead_code))]
+    #[inline(always)]
+    pub unsafe fn receiver_waiting(&self) -> bool {
+        unsafe { self.0.waiters().0 != 0 }
+    }
 }
 
 /// Blocks the running task on wait channel `chan` until something calls `wake` for the
@@ -724,14 +753,16 @@ pub unsafe fn block_on(chan: *const ()) {
 /// For interrupt handlers (interrupts are off): wakes the tasks blocked on `chan`, and
 /// if one outranks the interrupted task, asks for a switch as soon as the handler has
 /// returned (see the top of this file).
+///
+/// One function, out of line, for both UART handlers: the scan over the tasks and
+/// `cut_stretch` need registers that the handlers would otherwise save on every byte.
+/// As two separate calls (the scan, then `cut_stretch`), each with its own register saves,
+/// `shell` was chosen 1.4 us later after a receive interrupt and 1.25 us later after a
+/// transmit one (analyser medians).
+#[inline(never)]
 pub unsafe fn wake_from_isr(chan: *const ()) {
     unsafe {
-        let k = k();
-        if k.current == MAIN {
-            k.wake(chan, u8::MAX); // before `start`, which will pick the best task anyway
-            return;
-        }
-        if k.wake(chan, k.current_prio()) {
+        if k().wake_from_isr(chan) {
             // The CPU may have been idle in a stretched tick period. The woken task needs
             // the right time and its 1 ms ticks, so end the stretch at the next ms.
             tick::cut_stretch();

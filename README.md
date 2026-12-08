@@ -210,7 +210,7 @@ Each milestone ends with a number you measured, not just "it works".
   |---|---|---|
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110 | 609, 899, 47, 74, 91 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
-  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 124 µs, 24, 64 µs |
+  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.3 %, 124 µs, 26, 68 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -320,8 +320,9 @@ the same firmware puts idle at 99.50 %.
 - Writes go into a 128-byte ring buffer. The USART holds one byte besides the one it is shifting
   out, and the ATmega2560 has no DMA, so the "data register empty" (UDRE) interrupt moves one byte
   at a time, every 175 µs at 57 142 baud, and switches itself off when the buffer is empty.
-- Received bytes land in a 16-byte buffer that `read_byte` takes from.
-- Both rings use free-running `u8` indices. With a power-of-two size, the wrapping `head - tail` is
+- Received bytes landed in a 16-byte buffer that `read_byte` took from. Since 2026-12-08 they go
+  through a message queue instead ([Sending to a queue from an interrupt](#sending-to-a-queue-from-an-interrupt)).
+- The rings use free-running `u8` indices. With a power-of-two size, the wrapping `head - tail` is
   the fill level and `index % size` compiles to a mask: no division, and no count that the task and
   the interrupt would both have to update.
 - A task that finds the transmit buffer full blocks instead of spinning. The UDRE handler wakes it
@@ -730,9 +731,9 @@ out. `send` waits while the queue is full and `receive` while it is empty: FreeR
   senders, and like the semaphore's `give`, each skips the scan over the tasks when the count says
   nobody waits. Every waiter of that kind is woken; one that finds the queue empty (or full) again
   counts itself again.
-- **Tasks only, for now.** An interrupt handler can't wait, so it would need a send that gives up
-  when the queue is full (FreeRTOS's `xQueueSendFromISR`). The UART's receive buffer would be its
-  first user.
+- **Tasks only, at first.** An interrupt handler can't wait, so it needs a send that gives up
+  when the queue is full (FreeRTOS's `xQueueSendFromISR`). That came next, with the UART's receive
+  buffer as its first user: [Sending to a queue from an interrupt](#sending-to-a-queue-from-an-interrupt).
 
 **In the demo**, `producer` now sends `consumer` its events through a four-slot queue, instead of
 giving a semaphore and leaving a timestamp in a shared variable. Each event carries a sequence
@@ -829,6 +830,86 @@ about 9 % of a cooperative switch.
 
 The report's formatting is most of the extra flash, and its text the extra RAM (string constants
 live in RAM on the AVR). The round-trip gates moved up by the same 50 cycles, to 650 and 970.
+
+## Sending to a queue from an interrupt
+
+A task that finds a queue full waits for room. An interrupt handler can't. It runs on top of
+whichever task it interrupted, so "block the current task" would stop that task, which has nothing
+to do with the queue, and the handler itself would spin with interrupts off. Handlers get a send of
+their own, FreeRTOS's `xQueueSendFromISR`. `Queue::send_from_isr` puts the item in if there is
+room; otherwise it drops it and returns false. It never marks the running task as anything. If a
+receiver was waiting, it wakes it, and if that receiver outranks the interrupted task, it asks for
+a switch through INT6, as `wake_from_isr` does (FreeRTOS's `pxHigherPriorityTaskWoken` and
+`portYIELD_FROM_ISR`).
+
+**The UART's receive side is its first user.** The 16-byte ring, its two indices and the
+`RX_WAITING` flag are gone. Received bytes go through a `Queue<u8, 16>`, `read_byte` is the queue's
+`receive`, and the receive interrupt sends each byte with `send_from_isr` and counts the ones it
+drops. It still stamps the time when a reader is waiting, so the key → `shell` gate measures what
+it did before. The transmit side stays a ring. There the interrupt is the receiver, and it wakes the
+writer only once half the buffer is free, which a queue's `receive` doesn't do.
+
+**In the kernel crate**, `send_from_isr` reports whether receivers were waiting, and
+`wake_from_isr` wakes them and compares them with the interrupted task (the next part explains the
+split). Three new host tests (32 in all) cover:
+
+- the wake, and the comparison with the interrupted task's priority;
+- a full queue, which drops the newest item and blocks nobody;
+- the boot context, which has no priority to compare with: the receiver is woken, but no switch is
+  requested.
+
+Five deliberate mutations each fail at least one of them: blocking on a full queue, leaving the
+receiver count, never reporting waiting receivers, `current_prio()` for the boot context, and never
+asking for a switch.
+
+**Keeping the wake out of the handler.** An interrupt handler saves every register it uses on
+every run, whichever path it takes. It took three tries to keep the receive handler's own cost
+down:
+
+1. The first version inlined the scan over the tasks into the handler. It pushed and popped six
+   more registers (r12–r17) on every byte, 24 cycles, even when nobody waited.
+2. Behind a call, one extra register was left. The byte, read from UDR0 before the stamp's call,
+   had to survive that call in r17. Reading UDR0 after the stamp fixed it: the USART keeps the byte,
+   and the interrupt stays pending until it is read.
+3. The wake was then two calls, the kernel's scan and `cut_stretch`, each saving its own
+   registers. `shell` was chosen 1.4 µs later than before after a receive interrupt, and 1.25 µs
+   later after a transmit one. Now one out-of-line function in `sched` does the scan and the stretch
+   cut together, as the old `wake_from_isr` did for both UART handlers. That is why the kernel only
+   reports that receivers wait instead of waking them itself.
+
+What is left is 18 cycles on every received byte, counted along the path in the disassembly
+(129 → 147). 10 are the new byte counter. The other 8 are the queue: it reads its receiver count
+twice and wraps its tail with a compare where the ring used a mask. The analyser agrees: the
+receive interrupt gets `shell` chosen 1.1 µs later.
+
+**Testing it.** hil now types `t` and 23 spaces. The spaces arrive within 4 ms, while the shell
+prints `top` for about 50 ms. The `t` has already been taken out, so 16 spaces fill the queue and
+the receive interrupt has to drop the other 7. The line the shell prints after `top` must read
+`rx: 24 bytes, 7 dropped (queue full)`, and on the board it does. Two test builds show the check
+can fail:
+
+- A receive interrupt that called the task-side `send` hung the board halfway through printing
+  `top`, at the space that found the queue full. It blocked the task it had interrupted and then
+  spun with interrupts off. Five checks failed, this one included.
+- A receive buffer that overwrote its oldest byte when full (a common design for UART buffers)
+  printed `24 bytes, 0 dropped` and failed only this check.
+
+| On the board | ring buffer | **queue** |
+|---|---|---|
+| receive interrupt → `shell` chosen, median of 8 keys (analyser) | 62.75 µs | **63.87 µs** |
+| transmit interrupt (room again) → `shell` chosen, median | 56.25 µs | 56.25 µs |
+| demo: key → `shell` running (the firmware's stamp, in 4 µs steps) | 64 µs | 68 µs |
+| demo: busy and ticks/s in the second with `t` | 1.24 %, 25 | 1.28 %, 26 |
+| demo: `consumer` runs after a send, usually / at worst | 84 / 124 µs | 84 / 124 µs |
+| inversion: `high` waits behind the semaphore / mutex | 22 672 / 2 180 µs | 22 672 / 2 180 µs |
+| demo: flash / RAM (data + bss) | 17 764 / 2 884 B | 18 608 / 2 924 B |
+
+The firmware's own key figure moved by one 4 µs step of Timer1. The busiest second has the 24
+receive interrupts and the `rx:` line on top of `top`. The extra flash is `shell`, 820 B larger: its
+new line (`ufmt` inlines its formatting at every `{}`) and the queue's `receive`, inlined into it.
+The UART handlers and `wake_from_isr` together came out 10 B smaller. The extra RAM is mostly the
+new line's text. The `bench`, `bench-detail` and `bench-preempt` images are byte-identical to
+before, because they keep the polled UART. All four hil modes pass, and the demo has 14 checks now.
 
 ## Measuring (M6) and testing (M7)
 
