@@ -30,10 +30,22 @@
 //!   r1 … r31        31
 //!   RAMPZ, EIND     2          extended address bits for flash reads / indirect calls
 //!
-//! Every way into a switch builds that same frame, and every one leaves it the same
-//! way: restore SREG, then `ret`. Any of them can resume a task another one suspended.
+//! That is the whole frame. `yield_now` saves a short one (22 bytes) instead:
 //!
-//! - `yield_now()`: the task calls it; the frame's return address is the caller.
+//!   return address  3 bytes
+//!   SREG            1
+//!   r2 … r17        16         the registers a called function must preserve
+//!   r28, r29        2
+//!
+//! A call to `yield_now` is an ordinary call, so the compiler already treats r0, r18–r27
+//! and r30–r31 as destroyed by it and keeps r1 at 0 around it. RAMPZ and EIND are left
+//! out too: nothing after the C runtime's start-up writes them (checked in the
+//! disassembly), so every task sees the same values. `SHORT` records which kind each
+//! suspended task left; `next_task` returns it beside the next task's SP, and the
+//! restore pops the matching frame. Both end the same way, restore SREG, then `ret`, so
+//! any way into a switch can resume a task that any other one suspended.
+//!
+//! - `yield_now()`: the task calls it; the short frame's return address is the caller.
 //! - the tick ISR: `__vector_17` saves the frame itself, so its return address is the
 //!   PC the CPU pushed when the interrupt hit. The CPU cleared I to enter the handler,
 //!   so the SREG it saved has I clear; `on_tick` sets I in that saved copy, because the
@@ -101,6 +113,9 @@ static mut STACKS: [Stack; TASKS] = [[0; STACK_SIZE]; TASKS];
 // Written only by `spawn` (before interrupts are enabled) or with interrupts off
 // (the tick ISR, the yield path, and the critical sections below).
 static mut SAVED_SP: [u16; TASKS + 1] = [0; TASKS + 1];
+/// 1 if the task's saved frame is `yield_now`'s short one, 0 for the whole frame
+/// (`spawn` builds a whole one).
+static mut SHORT: [u8; TASKS + 1] = [0; TASKS + 1];
 static mut BASE: [*const u8; TASKS] = [null(); TASKS];
 static mut SLICE_LEFT: u8 = SLICE;
 static mut SWITCHES: u32 = 0;
@@ -138,12 +153,29 @@ macro_rules! save_context {
     };
 }
 
-/// Loads the stack pointer returned in r25:r24 and pops the frame in reverse.
-/// Interrupts are off until SREG is restored, so the two-byte SP write is atomic.
+/// The short frame `yield_now` saves (see the top of this file): SREG (then clears I)
+/// and the registers a called function must preserve. r1 is already 0.
+macro_rules! save_yield_context {
+    () => {
+        concat!(
+            "in r0, 0x3f\n", "cli\n", "push r0\n",
+            "push r2\n", "push r3\n", "push r4\n", "push r5\n", "push r6\n", "push r7\n",
+            "push r8\n", "push r9\n", "push r10\n", "push r11\n", "push r12\n", "push r13\n",
+            "push r14\n", "push r15\n", "push r16\n", "push r17\n", "push r28\n", "push r29\n",
+            "in r24, 0x3d\n", "in r25, 0x3e\n", // SPL, SPH
+        )
+    };
+}
+
+/// Loads the stack pointer returned in r25:r24, pops the frame in reverse and returns
+/// into the task: the whole frame if r22 is 0, the short one otherwise (`next_task`
+/// returns both). Interrupts are off until SREG is restored, so the two-byte SP write
+/// is atomic.
 macro_rules! restore_context {
     () => {
         concat!(
             "out 0x3d, r24\n", "out 0x3e, r25\n",
+            "tst r22\n", "brne 1f\n",
             "pop r0\n", "out 0x3c, r0\n",
             "pop r0\n", "out 0x3b, r0\n",
             "pop r31\n", "pop r30\n", "pop r29\n", "pop r28\n", "pop r27\n", "pop r26\n",
@@ -151,7 +183,12 @@ macro_rules! restore_context {
             "pop r19\n", "pop r18\n", "pop r17\n", "pop r16\n", "pop r15\n", "pop r14\n",
             "pop r13\n", "pop r12\n", "pop r11\n", "pop r10\n", "pop r9\n", "pop r8\n",
             "pop r7\n", "pop r6\n", "pop r5\n", "pop r4\n", "pop r3\n", "pop r2\n", "pop r1\n",
-            "pop r0\n", "out 0x3f, r0\n", "pop r0\n",
+            "pop r0\n", "out 0x3f, r0\n", "pop r0\n", "ret\n",
+            "1:\n",
+            "pop r29\n", "pop r28\n", "pop r17\n", "pop r16\n", "pop r15\n", "pop r14\n",
+            "pop r13\n", "pop r12\n", "pop r11\n", "pop r10\n", "pop r9\n", "pop r8\n",
+            "pop r7\n", "pop r6\n", "pop r5\n", "pop r4\n", "pop r3\n", "pop r2\n",
+            "pop r0\n", "out 0x3f, r0\n", "ret\n",
         )
     };
 }
@@ -198,7 +235,7 @@ pub fn start() -> ! {
 /// Gives up the CPU to an equal- or higher-priority Ready task, if there is one.
 #[unsafe(naked)]
 pub extern "C" fn yield_now() {
-    naked_asm!(save_context!(), "call {f}", restore_context!(), "ret", f = sym next_task);
+    naked_asm!(save_yield_context!(), "ldi r22, 1", "call {f}", restore_context!(), f = sym next_task);
 }
 
 /// Timer1 compare match A (vector 17). It replaces the weak default from the C
@@ -214,7 +251,7 @@ pub extern "C" fn yield_now() {
 #[unsafe(no_mangle)]
 pub extern "C" fn __vector_17() {
     naked_asm!(
-        "sbi 0x02, 4", save_context!(), "call {f}", restore_context!(), "ret",
+        "sbi 0x02, 4", save_context!(), "call {f}", restore_context!(),
         f = sym on_tick
     );
 }
@@ -226,14 +263,14 @@ pub extern "C" fn __vector_17() {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn __vector_7() {
-    naked_asm!(save_context!(), "call {f}", restore_context!(), "ret", f = sym on_switch_request);
+    naked_asm!(save_context!(), "call {f}", restore_context!(), f = sym on_switch_request);
 }
 
 #[cfg(not(feature = "bench"))]
-extern "C" fn on_switch_request(sp: u16) -> u16 {
+extern "C" fn on_switch_request(sp: u16) -> u32 {
     // SAFETY: as in `on_tick`: the saved SREG byte, and the task had I set.
     unsafe { *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I };
-    next_task(sp)
+    next_task(sp, 0)
 }
 
 /// Sets up INT6 as the switch request. PE6 is free: the Mega board doesn't take it to
@@ -273,7 +310,7 @@ const SAVED_SREG: usize = 34;
 const SREG_I: u8 = 0x80;
 
 /// Runs with interrupts off and the interrupted task's state on its stack.
-extern "C" fn on_tick(sp: u16) -> u16 {
+extern "C" fn on_tick(sp: u16) -> u32 {
     // SAFETY: `sp` is what `save_context` just left, so this is the saved SREG byte.
     // The task had I set (the tick fired); give it back when the frame is restored.
     unsafe { *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I };
@@ -282,7 +319,7 @@ extern "C" fn on_tick(sp: u16) -> u16 {
     unsafe {
         let k = k();
         if k.current == MAIN {
-            return sp; // `start` hasn't switched to the first task yet
+            return resume(sp, 0); // `start` hasn't switched to the first task yet
         }
 
         // Most ticks wake nobody: one comparison instead of scanning every task.
@@ -295,10 +332,17 @@ extern "C" fn on_tick(sp: u16) -> u16 {
         // At the end of a slice, `next_task` hands over to an equal-priority task if
         // there is one and otherwise picks this task again with a fresh slice.
         if switch || SLICE_LEFT == 0 {
-            return next_task(sp);
+            return next_task(sp, 0);
         }
     }
-    sp // same task carries on: restore exactly what we saved
+    resume(sp, 0) // same task carries on: restore exactly what we saved
+}
+
+/// What the restore in the switch paths takes: the SP in r25:r24 and, in r22, 0 for a
+/// whole frame or 1 for `yield_now`'s short one.
+#[inline(always)]
+fn resume(sp: u16, short: u8) -> u32 {
+    (sp as u32) << 16 | short as u32
 }
 
 /// Makes every task whose deadline has come Ready (`Sched::wake_due`). True if a woken
@@ -315,7 +359,7 @@ unsafe fn wake_sleepers(prio: u8) -> bool {
 
 /// Stores the outgoing SP, picks the next task and returns its SP. Called with
 /// interrupts off, from the yield path or the tick.
-extern "C" fn next_task(sp: u16) -> u16 {
+extern "C" fn next_task(sp: u16, short: u8) -> u32 {
     #[cfg(feature = "bench-detail")]
     let t0 = detail::now();
     unsafe {
@@ -325,6 +369,7 @@ extern "C" fn next_task(sp: u16) -> u16 {
         let k = k();
         core::hint::assert_unchecked(k.current <= MAIN);
         SAVED_SP[k.current] = sp;
+        SHORT[k.current] = short;
         #[cfg(not(feature = "bench"))]
         run_clock::charge(k.current);
         #[cfg(feature = "bench-detail")]
@@ -341,7 +386,7 @@ extern "C" fn next_task(sp: u16) -> u16 {
         SLICE_LEFT = SLICE;
         #[cfg(feature = "bench-detail")]
         detail::record(&raw mut detail::NEXT_TASK, t0);
-        SAVED_SP[next]
+        resume(SAVED_SP[next], SHORT[next])
     }
 }
 

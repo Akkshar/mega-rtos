@@ -173,7 +173,8 @@ Each milestone ends with a number you measured, not just "it works".
   come (FreeRTOS's `xNextTaskUnblockTime`), so most ticks skip the scan and its register cost (done,
   see [Tickless idle](#after-the-roadmap-tickless-idle)); and let `yield_now()` skip saving the
   call-clobbered registers, which the compiler already assumes a call destroys (needs a marker in
-  the frame so `restore` knows which kind it is popping).
+  the frame so `restore` knows which kind it is popping; done, see
+  [A short frame for `yield_now`](#a-short-frame-for-yield_now)).
 - [x] **M7: hardware-in-the-loop CI.** A self-hosted runner on the machine the Mega is plugged into
   flashes it, runs the benchmark, the priority-inversion test and the demo, and checks the serial
   output (later: analyser timings too).
@@ -206,7 +207,7 @@ Each milestone ends with a number you measured, not just "it works".
 
   | Mode | Gates | Now |
   |---|---|---|
-  | bench | round trip min ≤ 720 cycles, slowest round ≤ 1 050, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90 | 664, 950, 49, 74 |
+  | bench | round trip min ≤ 600 cycles, slowest round ≤ 920, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90 | 560, 850, 49, 74 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
   | demo | busy ≤ 2 %, worst wake after a give ≤ 150 µs, ≤ 30 ticks/s | 1.1 %, 100 µs, 22 |
 
@@ -661,6 +662,42 @@ count isn't 0, then sets it back to 0: `wake` readies every waiter, and one that
 semaphore taken again counts itself again. Three new tests cover it, and leaving out either the
 count or the reset makes two of them fail. Uncontended take + give went from 109 to **49** cycles,
 now cheaper than the mutex's 74, and its hil gate from 120 to 60.
+
+## A short frame for `yield_now`
+
+Every switch used to save the whole 38-byte frame. The tick and INT6 interrupt a task anywhere, so
+they must, but `yield_now` is an ordinary call: the compiler already treats r0, r18–r27 and r30–r31
+as destroyed by any call, and keeps r1 at 0 around it. So a yield now saves a short frame of 22
+bytes: the return address, SREG (for the I flag) and the registers a called function must keep,
+r2–r17, r28 and r29. RAMPZ and EIND are left out as well. In every image only the C runtime's
+start-up code writes them (both 0), apart from the context restores writing the same zeros back,
+so every task sees the same values.
+
+The restore has to know which kind it is popping, and the frame can't say: its top byte is EIND
+(always 0) in one and r29 (anything) in the other. So `next_task` records the kind for the task it
+suspends (`SHORT`, one byte per task) and returns the next task's kind beside its SP, as a `u32`
+whose top half lands in r25:r24 and whose low byte lands in r22. One `tst r22` / `brne` picks the
+pops. Both kinds end the same way, restore SREG, then `ret`, so a task the tick preempted can be
+resumed by another task's yield and the other way round. The inversion build does both every
+round, and its waits stay the same to within one 4 µs timer step.
+
+| On the board | whole frame always | **short frame for `yield_now`** |
+|---|---|---|
+| `bench`: yield round trip, min / avg | 664 / 677–679 cycles | **560** / 570–571 |
+| per cooperative switch | ≈ 332 cycles, 20.75 µs | **≈ 280 cycles, 17.5 µs** |
+| slowest round (a tick lands in it) | 950 | 850 |
+| `bench-detail`: `next_task` / `pick`, with the timer stamps | 168 / 93 | 172 / 93 |
+| `bench-preempt`: tick → next task running, median | 28.92 µs | 29.75 µs |
+| demo: receive interrupt → `shell` chosen, median | 53.0 µs | 53.25 µs |
+| demo: worst wake after a semaphore give | 100 µs | 92 µs |
+| demo: deepest stack of `blink` / `producer` (they only ever wait through a yield) | 67 / 86 B | 51 / 70 B |
+| flash: demo / `bench` | 15 078 / 6 674 B | 15 206 / 6 754 B |
+
+The assembly of a cooperative switch shrinks by about 65 cycles (save 77 → 42, restore 75 → 44,
+one `ldi` more), and keeping the flag costs `next_task` 4. The preemptive path pays for the flag
+without getting anything back: 13 cycles (0.83 µs) more from the tick to the next task running.
+Every hil check passes, a 30 s bench run and a 60 s demo run (590 producer → consumer events)
+booted once, and the bench gates came down to 600 and 920 cycles.
 
 ## Measuring (M6) and testing (M7)
 

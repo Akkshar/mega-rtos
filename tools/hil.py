@@ -32,12 +32,13 @@ STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
 # the same on every run, so the margins can be tight. A change that is meant to move a
 # number updates its gate in the same commit. Override one with --gate NAME=VALUE.
 GATES = {
-    # bench: yield_now() round trip between two tasks. 664 now (674 before the scheduler
-    # state moved into the kernel crate); 802 before the range loops in pick(), 1 464
-    # before the `% TASKS` fix.
-    "round_trip_min_cycles": 720,
-    # bench: the slowest round in a report, the one the tick interrupt lands in. 950 now.
-    "round_trip_max_cycles": 1050,
+    # bench: yield_now() round trip between two tasks. 560 now; 664 before yield_now
+    # saved a short frame, 802 before the range loops in pick(), 1 464 before the
+    # `% TASKS` fix.
+    "round_trip_min_cycles": 600,
+    # bench: the slowest round in a report, the one the tick interrupt lands in. 850 now,
+    # 950 before the short frame.
+    "round_trip_max_cycles": 920,
     # bench: uncontended semaphore take + give, 49 now; 106-109 while every give scanned
     # the tasks for waiters.
     "semaphore_cycles": 60,

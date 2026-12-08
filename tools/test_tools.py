@@ -30,9 +30,9 @@ t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65
 
 BENCH_LOG = """\
 mega-rtos bench: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-bench: yield round trip min 676 avg 690 max 966 cycles over 1000 rounds (timer read 14 cycles)
-bench: uncontended semaphore take+give min 49, mutex lock+unlock min 75 cycles over 1000 rounds
-bench: yield round trip min 674 avg 688 max 964 cycles over 1000 rounds (timer read 14 cycles)
+bench: yield round trip min 560 avg 570 max 850 cycles over 1000 rounds (timer read 7 cycles)
+bench: uncontended semaphore take+give min 49, mutex lock+unlock min 74 cycles over 1000 rounds
+bench: yield round trip min 560 avg 570 max 850 cycles over 1000 rounds (timer read 7 cycles)
 """
 
 INVERSION_LOG = """\
@@ -161,11 +161,11 @@ class TestHilParsers(unittest.TestCase):
 
     def test_bench(self):
         metrics, checks = hil.check_bench(BENCH_LOG.splitlines())
-        self.assertEqual(metrics["round_trip_cycles_min"], 674)
-        self.assertEqual(metrics["round_trip_cycles_max"], [966, 964])
-        self.assertEqual(metrics["per_switch_us_min"], 21.06)
+        self.assertEqual(metrics["round_trip_cycles_min"], 560)
+        self.assertEqual(metrics["round_trip_cycles_max"], [850, 850])
+        self.assertEqual(metrics["per_switch_us_min"], 17.5)
         self.assertEqual(metrics["semaphore_take_give_cycles_min"], 49)
-        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 75)
+        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 74)
         self.assertTrue(all(checks.values()), checks)
 
     def test_bench_needs_the_lock_line(self):
@@ -176,12 +176,14 @@ class TestHilParsers(unittest.TestCase):
 
     def test_gates_catch_the_earlier_slow_versions(self):
         # Each of these is a number the board really printed before a fix.
-        log = BENCH_LOG.replace("min 674 avg 688", "min 802 avg 823").replace("min 676 avg 690", "min 804 avg 825")
-        _, checks = hil.check_bench(log.splitlines())
-        self.assertFalse(checks["round trip min <= 720 cycles"])  # before the range loops in pick()
-        _, checks = hil.check_bench(BENCH_LOG.replace("max 964", "max 1184").splitlines())
-        self.assertFalse(checks["slowest round <= 1050 cycles"])  # M6, before tickless idle
-        _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 75", "lock+unlock min 154").splitlines())
+        for before in ("min 664 avg 678", "min 802 avg 823"):  # the whole frame; no range loops
+            log = BENCH_LOG.replace("min 560 avg 570", before)
+            _, checks = hil.check_bench(log.splitlines())
+            self.assertFalse(checks["round trip min <= 600 cycles"], before)
+        for before in ("max 950", "max 1184"):  # the whole frame; M6, before tickless idle
+            _, checks = hil.check_bench(BENCH_LOG.replace("max 850", before).splitlines())
+            self.assertFalse(checks["slowest round <= 920 cycles"], before)
+        _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 74", "lock+unlock min 154").splitlines())
         self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])  # before the waiter count
         _, checks = hil.check_bench(BENCH_LOG.replace("take+give min 49", "take+give min 106").splitlines())
         self.assertFalse(checks["semaphore take+give <= 60 cycles"])  # before its waiter count
@@ -197,7 +199,7 @@ class TestHilParsers(unittest.TestCase):
         lines = BENCH_LOG.splitlines()
         _, checks = hil.check_bench(lines + [garbled] + lines[1:])
         self.assertFalse(checks["booted once (no restarts)"])
-        self.assertTrue(checks["round trip min <= 720 cycles"])  # the numbers alone look fine
+        self.assertTrue(checks["round trip min <= 600 cycles"])  # the numbers alone look fine
         for check, log in ((hil.check_demo, DEMO_LOG), (hil.check_inversion, INVERSION_LOG)):
             lines = log.splitlines()
             _, checks = check(lines + lines)
