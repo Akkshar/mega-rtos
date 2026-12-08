@@ -352,7 +352,13 @@ what the tick's does: save the frame, set I in the saved SREG, `next_task`, rest
 of the handler is left on the suspended task's stack, and every task now resumes through a `ret`.
 It is the AVR's stand-in for the Cortex-M's PendSV. If that one instruction is a `cli` that opens
 a critical section, INT6 waits until the task turns interrupts back on, so the switch never lands
-inside one. (PE7 and
+inside one. A review of the change found where that wait went wrong: idle's loop starts with a
+`cli`, and an interrupt that lands just before it would leave idle to stretch the tick and lower
+the awake pin before INT6 got in, so the woken task could run without 1 ms ticks. A
+`SWITCH_REQUESTED` flag now marks a pending request: idle checks it after its `cli` and lets INT6
+in first, every switch decision clears it (so a request that was overtaken doesn't rotate the CPU
+to an equal-priority task), and INT6 raises the awake pin itself. That costs about 1 µs: receive
+interrupt → `shell` chosen 54.25 µs. (PE7 and
 INT7 would work too, but the CKOUT fuse can turn PE7 into a clock output.)
 
 | Demo, same commit, with and without the switch request | `yield_now` in the handler | INT6 |

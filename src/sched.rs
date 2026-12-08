@@ -17,7 +17,7 @@
 //! static and does the mechanism around it: critical sections, stacks, registers, the
 //! tick, switching.
 //!
-//! A switch pushes the outgoing task's entire CPU state onto its own stack, stores the
+//! A switch pushes the outgoing task's CPU state onto its own stack, stores the
 //! stack pointer, loads the next task's stack pointer and pops *its* state back. Since
 //! the program counter is on the stack too (as a return address), `ret` lands wherever
 //! that task stopped. A context switch is just "swap SP".
@@ -86,8 +86,9 @@ use kernel::Sched;
 pub use kernel::State;
 
 /// Each task's stack. Besides the task's own use, it has to hold whatever an interrupt
-/// pushes on top: the tick's full frame (~60 B with `next_task`), or a UART handler's
-/// registers plus a full frame when it switches tasks (~80 B).
+/// pushes on top: the full frame the tick or INT6 saves (~60 B with `next_task`), or a
+/// UART handler's registers. (Until INT6 took over, a UART handler that switched tasks
+/// left its registers under a full frame, ~80 B.)
 pub const STACK_SIZE: usize = 320;
 pub type Stack = [u8; STACK_SIZE];
 
@@ -243,8 +244,8 @@ pub extern "C" fn yield_now() {
 /// The first instruction raises the awake pin (D26 = PA4, see probe.rs): the tick is
 /// the only interrupt enabled, so it is what ends every idle sleep.
 ///
-/// It saves and restores the frame exactly as `yield_now` does and ends in `ret`, not
-/// `reti`: `on_tick` has set I in the saved SREG, so the restore turns interrupts back
+/// It saves the whole frame (`yield_now` saves a short one), restores whichever kind the
+/// next task left, and ends in `ret`, not `reti`: `on_tick` has set I in the saved SREG, so the restore turns interrupts back
 /// on. A task the tick suspended therefore resumes the same way from either path, with
 /// no `reti` (see the top of this file for why that matters on this chip).
 #[unsafe(naked)]
@@ -263,13 +264,28 @@ pub extern "C" fn __vector_17() {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn __vector_7() {
-    naked_asm!(save_context!(), "call {f}", restore_context!(), f = sym on_switch_request);
+    naked_asm!(
+        "sbi 0x02, 4", save_context!(), "call {f}", restore_context!(),
+        f = sym on_switch_request
+    );
 }
+
+/// Set by `request_switch`, cleared by every switch decision. A request can be overtaken:
+/// if the task returns into a critical section and blocks inside it, `next_task` has
+/// already chosen by the time INT6 comes in, and choosing again would only rotate the
+/// CPU to an equal-priority task.
+#[cfg(not(feature = "bench"))]
+static mut SWITCH_REQUESTED: bool = false;
 
 #[cfg(not(feature = "bench"))]
 extern "C" fn on_switch_request(sp: u16) -> u32 {
     // SAFETY: as in `on_tick`: the saved SREG byte, and the task had I set.
-    unsafe { *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I };
+    unsafe {
+        *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I;
+        if !SWITCH_REQUESTED {
+            return resume(sp, 0); // already switched: carry on
+        }
+    }
     next_task(sp, 0)
 }
 
@@ -300,7 +316,11 @@ fn init_switch_request() {
 /// PINE6 toggles PE6, and the edge sets INT6's flag.
 #[inline(always)]
 unsafe fn request_switch() {
-    unsafe { asm!("sbi 0x0C, 6") };
+    #[cfg(not(feature = "bench"))]
+    unsafe {
+        SWITCH_REQUESTED = true;
+        asm!("sbi 0x0C, 6");
+    }
 }
 
 /// Where `save_context` leaves the saved SREG: `sp` points at the next free byte and
@@ -357,8 +377,9 @@ unsafe fn wake_sleepers(prio: u8) -> bool {
     unsafe { k().wake_due(tick::now(), prio) }
 }
 
-/// Stores the outgoing SP, picks the next task and returns its SP. Called with
-/// interrupts off, from the yield path or the tick.
+/// Stores the outgoing SP and its frame kind, picks the next task and returns its SP
+/// and frame kind (`resume`). Called with interrupts off, from the yield path, the tick
+/// or INT6.
 extern "C" fn next_task(sp: u16, short: u8) -> u32 {
     #[cfg(feature = "bench-detail")]
     let t0 = detail::now();
@@ -370,6 +391,10 @@ extern "C" fn next_task(sp: u16, short: u8) -> u32 {
         core::hint::assert_unchecked(k.current <= MAIN);
         SAVED_SP[k.current] = sp;
         SHORT[k.current] = short;
+        #[cfg(not(feature = "bench"))]
+        {
+            SWITCH_REQUESTED = false; // this decision answers any pending request
+        }
         #[cfg(not(feature = "bench"))]
         run_clock::charge(k.current);
         #[cfg(feature = "bench-detail")]
@@ -451,6 +476,14 @@ pub extern "C" fn idle() -> ! {
         // `asm!` blocks are compiler barriers, so the `next_wake` read stays between them.
         unsafe {
             asm!("cli");
+            // An interrupt can land just before that `cli` and ask for a switch: INT6
+            // then waits for interrupts to come back on. Let it in now, before the
+            // stretch and the sleep, which are only for a CPU with nothing to run.
+            #[cfg(not(feature = "bench"))]
+            if SWITCH_REQUESTED {
+                asm!("sei", "nop"); // INT6 comes in after the `nop`
+                continue;
+            }
             // Idle can run through many interrupts without a switch; charging it here
             // keeps its gaps shorter than the run clock's wrap (see `run_clock`).
             #[cfg(not(feature = "bench"))]

@@ -44,7 +44,7 @@ GATES = {
     "semaphore_cycles": 60,
     # bench: uncontended mutex lock + unlock, 74 now; 154 without the waiter count's fast path.
     "mutex_cycles": 90,
-    # demo: consumer's worst wake-up after the producer's give, 96 us now.
+    # demo: consumer's worst wake-up after the producer's give, 92 us now.
     "wake_latency_us": 150,
     # demo: CPU busy in the busiest second after start-up, 1.07 % now.
     "busy_pct": 2.0,
