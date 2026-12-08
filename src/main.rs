@@ -2,8 +2,9 @@
 //!
 //! `main` sets up the hardware, hands it to the M5 demo (`demo.rs`), or with
 //! `--features bench` or `bench-preempt` to a context-switch benchmark (`bench.rs`), or
-//! with `--features inversion` to the priority-inversion scenario (`inversion.rs`), and
-//! starts the scheduler (`sched.rs`). Debug pins for the logic analyser:
+//! with `--features inversion` to the priority-inversion scenario (`inversion.rs`), or
+//! with `--features overflow` to a task that overruns its stack on purpose
+//! (`overflow.rs`), and starts the scheduler (`sched.rs`). Debug pins for the logic analyser:
 //!
 //!   D11 (OC1A)  toggled by Timer1 hardware at every tick (compare match)
 //!   D22         toggled by the tick ISR in software
@@ -19,20 +20,27 @@
 #![feature(asm_experimental_arch)]
 // The demo's UART handlers (uart.rs) are `extern "avr-interrupt"` functions.
 #![cfg_attr(not(feature = "bench"), feature(abi_avr_interrupt))]
-// The benchmark only needs yield and the inversion scenario only locks: the rest of
-// the kernel and drivers (sleep, `top`'s helpers, the LED) goes unused there.
-#![cfg_attr(any(feature = "bench", feature = "inversion"), allow(dead_code))]
+// The benchmark only needs yield, the inversion scenario only locks and the overflow
+// test only sleeps: the rest of the kernel and drivers (`top`'s helpers, the LED, the
+// queue) goes unused there.
+#![cfg_attr(any(feature = "bench", feature = "inversion", feature = "overflow"), allow(dead_code))]
 
-#[cfg(all(feature = "bench", feature = "inversion"))]
-compile_error!("`inversion` replaces the demo; build it without the bench features");
+#[cfg(any(
+    all(feature = "bench", feature = "inversion"),
+    all(feature = "bench", feature = "overflow"),
+    all(feature = "inversion", feature = "overflow"),
+))]
+compile_error!("`bench`, `inversion` and `overflow` each replace the demo; build one at a time");
 
 #[cfg(feature = "bench")]
 mod bench;
-#[cfg(not(any(feature = "bench", feature = "inversion")))]
+#[cfg(not(any(feature = "bench", feature = "inversion", feature = "overflow")))]
 mod demo;
 #[cfg(feature = "inversion")]
 mod inversion;
 mod led;
+#[cfg(feature = "overflow")]
+mod overflow;
 mod probe;
 mod sched;
 mod tick;
@@ -48,6 +56,8 @@ const MODE: &str = if cfg!(feature = "bench-preempt") {
     "bench"
 } else if cfg!(feature = "inversion") {
     "inversion"
+} else if cfg!(feature = "overflow") {
+    "overflow"
 } else {
     "M5 demo"
 };
@@ -76,8 +86,13 @@ fn main() -> ! {
     unsafe {
         #[cfg(not(feature = "bench"))]
         sched::start_run_clock(dp.TC3);
-        #[cfg(not(any(feature = "bench", feature = "inversion")))]
+        #[cfg(not(any(feature = "bench", feature = "inversion", feature = "overflow")))]
         demo::spawn(led, serial);
+        #[cfg(feature = "overflow")]
+        {
+            drop(led);
+            overflow::spawn(serial);
+        }
         #[cfg(feature = "inversion")]
         {
             drop(led);

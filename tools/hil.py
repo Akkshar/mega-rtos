@@ -4,12 +4,14 @@
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
+    uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-overflow.elf --mode overflow
 
 Prints a JSON summary of the parsed metrics and exits 0 if every check passes,
 1 if one fails, 2 if flashing or the serial port failed, 3 if guard.py refused.
 Besides correctness, the checks include performance gates (GATES in hil.py): a run that
 comes out slower than the board measures now, by more than a small margin, fails.
-The line formats come from src/demo.rs, src/bench.rs and src/inversion.rs.
+The line formats come from src/demo.rs, src/bench.rs, src/inversion.rs, src/overflow.rs
+and sched.rs's stack overflow report.
 """
 
 import argparse
@@ -25,6 +27,7 @@ from pathlib import Path
 import guard
 
 STACK_SIZE = 320  # sched.rs
+GUARD = 4  # sched.rs: the bottom bytes of each stack that `next_task` checks
 STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
 
 # Performance gates: each is what the board measures now plus a small margin, so a run
@@ -32,13 +35,13 @@ STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
 # the same on every run, so the margins can be tight. A change that is meant to move a
 # number updates its gate in the same commit. Override one with --gate NAME=VALUE.
 GATES = {
-    # bench: yield_now() round trip between two tasks. 559 now; 664 before yield_now
-    # saved a short frame, 802 before the range loops in pick(), 1 464 before the
-    # `% TASKS` fix.
-    "round_trip_min_cycles": 600,
-    # bench: the slowest round in a report, the one the tick interrupt lands in. 849 now,
-    # 950 before the short frame.
-    "round_trip_max_cycles": 920,
+    # bench: yield_now() round trip between two tasks. 609 now, 559 before every switch
+    # checked the stack guard; 664 before yield_now saved a short frame, 802 before the
+    # range loops in pick(), 1 464 before the `% TASKS` fix.
+    "round_trip_min_cycles": 650,
+    # bench: the slowest round in a report, the one the tick interrupt lands in. 899 now,
+    # 849 before the stack guard, 950 before the short frame.
+    "round_trip_max_cycles": 970,
     # bench: uncontended semaphore take + give, 47 now; 106-109 while every give scanned
     # the tasks for waiters.
     "semaphore_cycles": 60,
@@ -89,6 +92,8 @@ LOCKS = re.compile(
     r"bench: uncontended semaphore take\+give min (\d+), mutex lock\+unlock min (\d+)"
     r"(?:, queue send\+receive min (\d+))? cycles"
 )
+OVERFLOW = re.compile(r"stack overflow: task (\d+) wrote into the last (\d+) bytes of its (\d+) B stack")
+DIVE = re.compile(r"overflow test: (\d+) levels deep, stack (\d+) B")
 INVERSION = re.compile(
     r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
     r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
@@ -149,10 +154,12 @@ def capture(port, baud, seconds, key_after_reports=None):
 
 
 def booted(lines, image):
-    """The checks every mode shares: `image`'s banner is there, and the board didn't restart."""
+    """The checks every mode shares: `image`'s banner is there, the board didn't restart,
+    and no task overran its stack (sched.rs halts with a report if one does)."""
     return {
         "banner": any(f"mega-rtos {image}" in l for l in lines),
         "booted once (no restarts)": sum(bool(BANNER.search(l)) for l in lines) == 1,
+        "no stack overflow reported": not any(OVERFLOW.search(l) for l in lines),
     }
 
 
@@ -262,6 +269,34 @@ def check_bench(lines, gates=GATES):
     return metrics, checks
 
 
+def check_overflow(lines):
+    """The overflow build's task dives 3 bytes deeper each round, one byte less than the
+    guard (src/overflow.rs), so the guard check must halt the board on the first round
+    whose deepest point reached the guard: not before (a false alarm), not after."""
+    dives = [(int(m[1]), int(m[2])) for m in map(DIVE.search, lines) if m]
+    reports = [(i, m) for i, m in enumerate(map(OVERFLOW.search, lines)) if m]
+    limit = STACK_SIZE - GUARD  # the most a task may use without touching the guard
+    metrics = {
+        "dives": len(dives),
+        "levels_last": dives[-1][0] if dives else None,
+        # The deepest stack use after the last dive before the report, and after the one
+        # that set it off.
+        "stack_before_report": dives[-2][1] if len(dives) >= 2 else None,
+        "stack_reported": dives[-1][1] if dives else None,
+        "reported_task": int(reports[0][1][1]) if reports else None,
+    }
+    checks = booted(lines, "overflow")
+    del checks["no stack overflow reported"]
+    checks.update({
+        "the overflow is reported once, for task 1": len(reports) == 1 and metrics["reported_task"] == 1,
+        # Halted: nothing after the report, although the task printed every 20 ms before it.
+        "halted after the report": bool(reports) and reports[0][0] == len(lines) - 1,
+        f"caught on the first dive into the guard (past {limit} B)": len(dives) >= 2
+        and metrics["stack_before_report"] <= limit < metrics["stack_reported"],
+    })
+    return metrics, checks
+
+
 def check_preempt(lines):
     """The bench-preempt build prints only its banner: its tasks spin without yielding,
     and the switch timing comes from the logic analyser (la.py analyze --preempt)."""
@@ -301,7 +336,7 @@ def main():
     ap.add_argument("--port", default=os.environ.get("MEGA_PORT", "COM3"))
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
-    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion"], required=True)
+    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow"], required=True)
     ap.add_argument("--seconds", type=float, default=6)
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--gate", action="append", default=[], metavar="NAME=VALUE",
@@ -330,6 +365,8 @@ def main():
         metrics, checks = check_bench(lines, gates)
     elif args.mode == "inversion":
         metrics, checks = check_inversion(lines, gates)
+    elif args.mode == "overflow":
+        metrics, checks = check_overflow(lines)
     else:
         metrics, checks = check_preempt(lines)
 

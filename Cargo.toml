@@ -19,6 +19,9 @@ bench-preempt = ["bench"]
 # Replace the demo with a priority-inversion scenario: three tasks share a lock, in rounds
 # that alternate between a semaphore (no inheritance) and a mutex (inheritance).
 inversion = []
+# Replace the demo with a task that overruns its stack on purpose, to show the guard check
+# catching it.
+overflow = []
 
 [dependencies]
 panic-halt = "1.0.0"

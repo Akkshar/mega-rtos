@@ -33,6 +33,8 @@ jobs:
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-bench.elf
           cargo build --release --features inversion
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
+          cargo build --release --features overflow
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-overflow.elf
           cargo build --release
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
 
@@ -47,6 +49,12 @@ jobs:
           uv run --no-project --with pyserial python tools/hil.py
           --elf target/fw/mega-rtos-inversion.elf --mode inversion
           --log target/hil/inversion.log > target/hil/inversion.json
+
+      - name: Stack overflow caught on the board
+        run: >
+          uv run --no-project --with pyserial python tools/hil.py
+          --elf target/fw/mega-rtos-overflow.elf --mode overflow
+          --log target/hil/overflow.log > target/hil/overflow.json
 
       # The demo runs last, so it's what stays on the board afterwards.
       - name: Demo checks on the board

@@ -61,6 +61,10 @@
 //! so it is a timing margin in the chip, not a race in this code. README, "The bench
 //! reset bug", has the hunt.
 //!
+//! Every switch first checks the stack guard of the task it leaves (`check_stack`), and
+//! stops the system with a report if that task got within GUARD bytes of the end of its
+//! stack.
+//!
 //! `sleep_until`, `Semaphore::take` and `Semaphore::give` (and the mutex and queue
 //! operations) change task states and then yield *inside* `interrupt::free`. The yield saves SREG with I clear, so when the task
 //! is switched back in it is still inside its critical section, and the tick can't
@@ -77,8 +81,9 @@
 //! AVR), so the task resumed by finishing the handler and its `reti`: the shape of the
 //! bench reset bug.
 
-use crate::{probe, tick};
+use crate::{probe, tick, uart};
 use arduino_hal::pac::CPU;
+use arduino_hal::prelude::*;
 use avr_device::interrupt;
 use core::arch::{asm, naked_asm};
 use core::ptr::{addr_of, null};
@@ -92,12 +97,15 @@ pub use kernel::State;
 pub const STACK_SIZE: usize = 320;
 pub type Stack = [u8; STACK_SIZE];
 
-/// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, and the
-/// `inversion` build idle plus low, medium and high.
+/// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, the
+/// `inversion` build idle plus low, medium and high, and the `overflow` build idle plus
+/// the task that overruns its stack.
 pub const TASKS: usize = if cfg!(feature = "bench") {
     3
 } else if cfg!(feature = "inversion") {
     4
+} else if cfg!(feature = "overflow") {
+    2
 } else {
     6
 };
@@ -108,6 +116,10 @@ pub const SLICE: u8 = 5;
 const MAIN: usize = TASKS; // the boot context; parked forever once `start` runs
 const FRAME: usize = 38;
 const PAINT: u8 = 0xA5;
+/// The bottom GUARD bytes of every task's stack keep the paint `spawn` puts there unless
+/// the task, or an interrupt on top of it, got that close to the end of its stack.
+/// `next_task` checks them whenever it switches away from a task (`check_stack`).
+pub const GUARD: usize = 4;
 
 static mut STACKS: [Stack; TASKS] = [[0; STACK_SIZE]; TASKS];
 
@@ -117,7 +129,15 @@ static mut SAVED_SP: [u16; TASKS + 1] = [0; TASKS + 1];
 /// 1 if the task's saved frame is `yield_now`'s short one, 0 for the whole frame
 /// (`spawn` builds a whole one).
 static mut SHORT: [u8; TASKS + 1] = [0; TASKS + 1];
-static mut BASE: [*const u8; TASKS] = [null(); TASKS];
+/// Where each task's stack starts (its lowest address, where the guard is). The boot
+/// context's entry points at painted bytes of its own, so `next_task` can check
+/// whoever it switches away from without asking whether that is a task.
+static mut BASE: [*const u8; TASKS + 1] = {
+    let mut base = [null(); TASKS + 1];
+    base[MAIN] = MAIN_GUARD.as_ptr();
+    base
+};
+static MAIN_GUARD: [u8; GUARD] = [PAINT; GUARD];
 static mut SLICE_LEFT: u8 = SLICE;
 static mut SWITCHES: u32 = 0;
 /// Who is running, priorities, states, sleepers, waits: everything the scheduling
@@ -389,6 +409,7 @@ extern "C" fn next_task(sp: u16, short: u8) -> u32 {
         // either across calls and statics, so these hints remove two bounds checks.
         let k = k();
         core::hint::assert_unchecked(k.current <= MAIN);
+        check_stack(k.current);
         SAVED_SP[k.current] = sp;
         SHORT[k.current] = short;
         #[cfg(not(feature = "bench"))]
@@ -412,6 +433,75 @@ extern "C" fn next_task(sp: u16, short: u8) -> u32 {
         #[cfg(feature = "bench-detail")]
         detail::record(&raw mut detail::NEXT_TASK, t0);
         resume(SAVED_SP[next], SHORT[next])
+    }
+}
+
+/// Stops the system with a report if task `id` has written into its guard bytes (see
+/// GUARD), as FreeRTOS's `configCHECK_FOR_STACK_OVERFLOW` = 2 does (it checks 16 bytes).
+/// It runs as the switch leaves the task, before any other task runs: below the guard
+/// lies the next stack down, whose top holds that task's saved state, and below task 0's
+/// stack lies the kernel's own data.
+///
+/// It can miss an overflow that jumped the guard without writing it, as a large local
+/// array would that the function never fills.
+#[inline(always)]
+unsafe fn check_stack(id: usize) {
+    unsafe {
+        core::hint::assert_unchecked(id <= MAIN);
+        let g = BASE[id];
+        // Four loads with post-increment, each compared as soon as it arrives: 17 cycles
+        // when the guard is intact, 25 per switch with the lookup above (measured). In plain Rust the AVR backend made a 0/1 value of a
+        // 32-bit compare first and pushed `pick`'s loop out of its registers (+53 cycles
+        // per switch); byte by byte it copied the pointer before every load (+31). The
+        // report is out of `brne`'s reach (64 words), hence the `rjmp` next to it.
+        const { assert!(GUARD == 4) };
+        asm!(
+            "ld {t}, {g}+", "cpi {t}, {paint}", "brne 1f",
+            "ld {t}, {g}+", "cpi {t}, {paint}", "brne 1f",
+            "ld {t}, {g}+", "cpi {t}, {paint}", "brne 1f",
+            "ld {t}, {g}+", "cpi {t}, {paint}", "breq 2f",
+            "1: rjmp {bad}",
+            "2:",
+            g = inout(reg_ptr) g => _,
+            t = out(reg_upper) _,
+            paint = const PAINT,
+            bad = label { stack_overflow(id) },
+            options(readonly, nostack),
+        );
+    }
+}
+
+/// Moves to a stack nothing else uses, then reports. The overflowing task's stack has
+/// no room left, and below task 0's lies the kernel's data, so the report can't run
+/// there. The top of RAM was `main`'s stack, which is never resumed once `start` has
+/// switched to the first task. Interrupts are off (we are in `next_task`), so writing
+/// SP's two halves is atomic, and they stay off.
+#[unsafe(naked)]
+#[cold]
+extern "C" fn stack_overflow(id: usize) -> ! {
+    naked_asm!(
+        "ldi r18, 0xFF", "out 0x3d, r18", // SPL
+        "ldi r18, 0x21", "out 0x3e, r18", // SPH: SP = RAMEND, 0x21FF on the ATmega2560
+        "jmp {report}",                   // `id` is still in r25:r24
+        report = sym report_overflow,
+    );
+}
+
+extern "C" fn report_overflow(id: usize) -> ! {
+    // SAFETY: interrupts are off for good (see `stack_overflow`).
+    let mut out = unsafe { uart::Polled::take_over() };
+    ufmt::uwriteln!(
+        out,
+        "stack overflow: task {} wrote into the last {} bytes of its {} B stack; halted",
+        id,
+        GUARD,
+        STACK_SIZE
+    )
+    .unwrap_infallible();
+    loop {
+        // With interrupts off nothing wakes the CPU: it stops here (or spins, before the
+        // idle task has enabled sleep).
+        unsafe { asm!("sleep") };
     }
 }
 

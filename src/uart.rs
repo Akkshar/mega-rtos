@@ -231,6 +231,42 @@ extern "avr-interrupt" fn on_udre() {
     }
 }
 
+/// Sends by polling, for the one message the firmware prints before it stops for good
+/// (`sched`'s stack overflow report). Whatever the transmit interrupt hasn't sent yet
+/// goes out first, so the output stays in order.
+pub struct Polled(());
+
+impl Polled {
+    /// SAFETY: interrupts must be off and stay off: this takes over the transmitter.
+    pub unsafe fn take_over() -> Self {
+        #[cfg(not(feature = "bench"))]
+        unsafe {
+            USART0::steal().ucsr0b().modify(|_, w| w.udrie0().clear_bit());
+            while TX_HEAD != TX_TAIL {
+                send_polled(TX[TX_TAIL as usize % TX_SIZE]);
+                TX_TAIL = TX_TAIL.wrapping_add(1);
+            }
+        }
+        Polled(())
+    }
+}
+
+fn send_polled(byte: u8) {
+    // SAFETY: `Polled::take_over` made this the only code using the transmitter.
+    let usart = unsafe { USART0::steal() };
+    while usart.ucsr0a().read().udre0().bit_is_clear() {}
+    usart.udr0().write(|w| w.set(byte));
+}
+
+impl ufmt::uWrite for Polled {
+    type Error = Infallible;
+
+    fn write_str(&mut self, s: &str) -> Result<(), Infallible> {
+        s.bytes().for_each(send_polled);
+        Ok(())
+    }
+}
+
 impl ufmt::uWrite for Uart0 {
     type Error = Infallible;
 

@@ -31,9 +31,20 @@ t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65
 
 BENCH_LOG = """\
 mega-rtos bench: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-bench: yield round trip min 559 avg 569 max 849 cycles over 1000 rounds (timer read 7 cycles)
+bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer read 7 cycles)
 bench: uncontended semaphore take+give min 47, mutex lock+unlock min 74, queue send+receive min 91 cycles over 1000 rounds
-bench: yield round trip min 559 avg 569 max 849 cycles over 1000 rounds (timer read 7 cycles)
+bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer read 7 cycles)
+"""
+
+# A real run, cut to its last dives: the board prints one line per dive (3 bytes deeper
+# each) and halts after the report.
+OVERFLOW_LOG = """\
+mega-rtos overflow: 2 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+overflow test: 60 levels deep, stack 224 B
+overflow test: 89 levels deep, stack 311 B
+overflow test: 90 levels deep, stack 314 B
+overflow test: 91 levels deep, stack 317 B
+stack overflow: task 1 wrote into the last 4 bytes of its 320 B stack; halted
 """
 
 INVERSION_LOG = """\
@@ -189,9 +200,9 @@ class TestHilParsers(unittest.TestCase):
 
     def test_bench(self):
         metrics, checks = hil.check_bench(BENCH_LOG.splitlines())
-        self.assertEqual(metrics["round_trip_cycles_min"], 559)
-        self.assertEqual(metrics["round_trip_cycles_max"], [849, 849])
-        self.assertEqual(metrics["per_switch_us_min"], 17.47)
+        self.assertEqual(metrics["round_trip_cycles_min"], 609)
+        self.assertEqual(metrics["round_trip_cycles_max"], [899, 899])
+        self.assertEqual(metrics["per_switch_us_min"], 19.03)
         self.assertEqual(metrics["semaphore_take_give_cycles_min"], 47)
         self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 74)
         self.assertEqual(metrics["queue_send_receive_cycles_min"], 91)
@@ -216,13 +227,14 @@ class TestHilParsers(unittest.TestCase):
 
     def test_gates_catch_the_earlier_slow_versions(self):
         # Each of these is a number the board really printed before a fix.
+        # (The stack guard check has since added 50 cycles to the round trip and its gates:
+        # the whole frame's 950-cycle slowest round would be about 1 000 with it.)
         for before in ("min 664 avg 678", "min 802 avg 823"):  # the whole frame; no range loops
-            log = BENCH_LOG.replace("min 559 avg 569", before)
+            log = BENCH_LOG.replace("min 609 avg 621", before)
             _, checks = hil.check_bench(log.splitlines())
-            self.assertFalse(checks["round trip min <= 600 cycles"], before)
-        for before in ("max 950", "max 1184"):  # the whole frame; M6, before tickless idle
-            _, checks = hil.check_bench(BENCH_LOG.replace("max 849", before).splitlines())
-            self.assertFalse(checks["slowest round <= 920 cycles"], before)
+            self.assertFalse(checks["round trip min <= 650 cycles"], before)
+        _, checks = hil.check_bench(BENCH_LOG.replace("max 899", "max 1184").splitlines())
+        self.assertFalse(checks["slowest round <= 970 cycles"])  # M6, before tickless idle
         _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 74", "lock+unlock min 154").splitlines())
         self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])  # before the waiter count
         _, checks = hil.check_bench(BENCH_LOG.replace("take+give min 47", "take+give min 106").splitlines())
@@ -239,7 +251,7 @@ class TestHilParsers(unittest.TestCase):
         lines = BENCH_LOG.splitlines()
         _, checks = hil.check_bench(lines + [garbled] + lines[1:])
         self.assertFalse(checks["booted once (no restarts)"])
-        self.assertTrue(checks["round trip min <= 600 cycles"])  # the numbers alone look fine
+        self.assertTrue(checks["round trip min <= 650 cycles"])  # the numbers alone look fine
         for check, log in ((hil.check_demo, DEMO_LOG), (hil.check_inversion, INVERSION_LOG)):
             lines = log.splitlines()
             _, checks = check(lines + lines)
@@ -247,6 +259,34 @@ class TestHilParsers(unittest.TestCase):
         banner = "mega-rtos bench-preempt: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)"
         _, checks = hil.check_preempt([banner, banner])
         self.assertFalse(checks["booted once (no restarts)"])
+
+    def test_overflow(self):
+        metrics, checks = hil.check_overflow(OVERFLOW_LOG.splitlines())
+        self.assertEqual((metrics["stack_before_report"], metrics["stack_reported"]), (314, 317))
+        self.assertTrue(all(checks.values()), checks)
+        name = "caught on the first dive into the guard (past 316 B)"
+        # A false alarm: halted while the task still kept clear of the guard.
+        log = OVERFLOW_LOG.replace("91 levels deep, stack 317 B", "91 levels deep, stack 316 B")
+        _, checks = hil.check_overflow(log.splitlines())
+        self.assertFalse(checks[name])
+        # A miss: a dive went into the guard and the next one ran anyway.
+        log = OVERFLOW_LOG.replace("90 levels deep, stack 314 B", "90 levels deep, stack 317 B")
+        _, checks = hil.check_overflow(log.splitlines())
+        self.assertFalse(checks[name])
+        # No report at all, or a board that kept going after it.
+        lines = OVERFLOW_LOG.splitlines()
+        _, checks = hil.check_overflow(lines[:-1])
+        self.assertFalse(checks["the overflow is reported once, for task 1"])
+        _, checks = hil.check_overflow(lines + ["overflow test: 92 levels deep, stack 320 B"])
+        self.assertFalse(checks["halted after the report"])
+
+    def test_every_other_mode_fails_on_a_stack_overflow(self):
+        report = "stack overflow: task 3 wrote into the last 4 bytes of its 320 B stack; halted"
+        for check, log in ((hil.check_demo, DEMO_LOG), (hil.check_bench, BENCH_LOG), (hil.check_inversion, INVERSION_LOG)):
+            _, checks = check(log.splitlines())
+            self.assertTrue(checks["no stack overflow reported"], check.__name__)
+            _, checks = check(log.splitlines() + [report])
+            self.assertFalse(checks["no stack overflow reported"], check.__name__)
 
     def test_gate_override(self):
         gates = dict(hil.GATES, mutex_cycles=70)

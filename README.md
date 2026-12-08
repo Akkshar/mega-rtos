@@ -202,14 +202,16 @@ Each milestone ends with a number you measured, not just "it works".
   *Stricter checks since 2026-12-08*: that first green run passed while the bench build was
   restarting about once a second ([The bench reset bug](#the-bench-reset-bug)), because the checks
   only asked whether the right lines came out. Now every mode also checks that the board booted
-  exactly once (one banner per capture), and the numbers must stay inside performance gates
+  exactly once (one banner per capture) and reported no
+  [stack overflow](#a-stack-overflow-check), and the numbers must stay inside performance gates
   (`GATES` in `tools/hil.py`):
 
   | Mode | Gates | Now |
   |---|---|---|
-  | bench | round trip min ≤ 600 cycles, slowest round ≤ 920, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110 | 559, 849, 47, 74, 91 |
+  | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110 | 609, 899, 47, 74, 91 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
-  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 120 µs, 24, 64 µs |
+  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 124 µs, 24, 64 µs |
+  | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
   the run. A change that is meant to move a number updates its gate in the same commit, and
@@ -767,6 +769,66 @@ number came out at or below the old one.
 Most of the demo's extra flash is `consumer` (1 096 B now, its line formats five numbers with
 `ufmt` inlined) and `send` for the demo's event type (292 B). All four hil modes pass; the demo has
 12 checks now.
+
+## A stack overflow check
+
+Every task has a fixed 320-byte stack, and nothing stopped a task from running off the end of it.
+The next stack down holds that task's saved registers, and below task 0's lies the kernel's own
+data, so an overflow showed up later as a crash somewhere else. `stack_used` could only say
+afterwards how deep each stack had been.
+
+Now the bottom four bytes of every stack are a guard. `spawn` paints the whole stack with 0xA5, as
+it did for `stack_used`, and `next_task` checks the guard each time it switches away from a task,
+before any other task runs. If a guard byte has changed, the task (or an interrupt on top of it)
+got within four bytes of the end, and the firmware stops. It moves to a stack nothing else uses
+(the top of RAM: `main`'s stack, never resumed once the scheduler has started), sends whatever the
+UART still had queued, prints the report by polling and halts with interrupts off:
+
+```
+stack overflow: task 1 wrote into the last 4 bytes of its 320 B stack; halted
+```
+
+This is FreeRTOS's `configCHECK_FOR_STACK_OVERFLOW = 2`, which checks 16 bytes. Like it, the check
+can miss an overflow that jumps the guard without writing to it, such as a large local array that
+a function never fills; calls and pushes write every byte on the way down.
+
+**Testing it.** `--features overflow` builds a task that recurses one level deeper every 20 ms. A
+level is only the 3-byte return address its `call` pushes (checked in the disassembly), one byte
+less than the guard, so the first dive that reaches the guard writes guard bytes and nothing past
+them. hil's `--mode overflow` checks that the board halts after exactly that dive: on the board the
+task's stack went 311, 314, then 317 B, past the 316 B that leave the guard alone, and the report
+came right after that dive, with nothing after it. Built without the check, the same image ran on
+past its stack and the board restarted 8 times in 6 s with no report, failing four of the checks.
+Every other mode now checks that no overflow was reported.
+
+**The cost** is four loads and compares per switch. Getting it down to that took three versions,
+measured on the bench's round trip (two switches):
+
+| Version of the check | round trip, min | per switch |
+|---|---|---|
+| none | 559 cycles | – |
+| one 32-bit compare, in Rust | 666 | +53 |
+| four byte compares, in Rust | 621 | +31 |
+| four `ld X+` / `cpi` in `asm!`, branching to the report | **609** | **+25** |
+
+For the 32-bit compare the AVR backend first made a 0/1 value and then branched on it, and holding
+all four bytes at once pushed `pick`'s loop out of its registers, so `next_task` saved two more.
+Byte by byte, it copied the pointer before every load. The `asm!` version branches to a local
+`rjmp` to reach the report, which lies beyond `brne`'s 64 words. What is left is the lookup of the
+task's stack base (7 cycles) and four times `ld`, `cpi` and a branch (17), 25 cycles measured:
+about 9 % of a cooperative switch.
+
+| On the board | before | **with the guard check** |
+|---|---|---|
+| `bench`: yield round trip, min / slowest | 559 / 849 cycles | **609 / 899** |
+| `bench-detail`: `next_task` / `pick`, with the timer stamps | 172 / 93 | 197 / 93 |
+| `bench-preempt`: tick → next task running, median (12 MHz) | 29.75 µs | 31.33 µs |
+| demo: `consumer` runs after a send, worst | 120 µs | 124 µs |
+| inversion: `high` waits behind the semaphore / mutex | 22 656 / 2 176 µs | 22 672 / 2 180 µs |
+| demo: flash / RAM (data + bss) | 17 030 / 2 806 B | 17 764 / 2 884 B |
+
+The report's formatting is most of the extra flash, and its text the extra RAM (string constants
+live in RAM on the AVR). The round-trip gates moved up by the same 50 cycles, to 650 and 970.
 
 ## Measuring (M6) and testing (M7)
 
