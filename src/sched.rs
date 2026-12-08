@@ -24,14 +24,23 @@
 //!   r1 … r31        31
 //!   RAMPZ, EIND     2          extended address bits for flash reads / indirect calls
 //!
-//! Both ways into a switch build that same frame, so either can resume a task the
-//! other one suspended:
+//! Both ways into a switch build that same frame, and both leave it the same way:
+//! restore SREG, then `ret`. Either can resume a task the other one suspended.
 //!
 //! - `yield_now()`: the task calls it; the frame's return address is the caller.
-//! - the tick ISR: `__vector_17` is just `call preempt; reti`. `preempt` saves the
-//!   frame, whose return address points at that `reti`. A preempted task therefore
-//!   resumes into `reti`, which re-enables interrupts and returns to wherever the
-//!   interrupt hit it. (FreeRTOS's AVR port uses the same trick.)
+//! - the tick ISR: `__vector_17` saves the frame itself, so its return address is the
+//!   PC the CPU pushed when the interrupt hit. The CPU cleared I to enter the handler,
+//!   so the SREG it saved has I clear; `on_tick` sets I in that saved copy, because the
+//!   task had interrupts on (or the tick couldn't have fired). Restoring SREG gives the
+//!   task its interrupts back, and the handler ends in `ret`, never `reti`.
+//!
+//! Until 2026-12-08 the handler was FreeRTOS's AVR arrangement: `call preempt; reti`,
+//! so a preempted task resumed through `yield_now`'s `ret` into that `reti`. On this
+//! board's ATmega2560 at 16 MHz, that path crashed whenever the resumed task's first
+//! instruction was `cli` or `sei` (a preemption just after a critical section, followed
+//! straight away by the next one). At 8 MHz the same firmware survived it every time,
+//! so it is a timing margin in the chip, not a race in this code. README, "The bench
+//! reset bug", has the hunt.
 //!
 //! `sleep_until`, `Semaphore::take` and `Semaphore::give` change task states and then
 //! yield *inside* `interrupt::free`. The yield saves SREG with I clear, so when the task
@@ -42,7 +51,9 @@
 //! woken task outranks the interrupted one, the handler calls `yield_now` itself: the
 //! frame goes on top of the handler's own registers on the interrupted task's stack, and
 //! when that task is resumed it finishes the handler, whose `reti` returns it to wherever
-//! it was interrupted. FreeRTOS's `portYIELD_FROM_ISR` works the same way on AVR.
+//! it was interrupted. FreeRTOS's `portYIELD_FROM_ISR` works the same way on AVR. That
+//! is still a `yield_now` resume ending in a `reti`, the shape of the 2026-12-08 crash,
+//! though the handler's own epilogue runs in between; only the demo's UART uses it.
 
 use crate::{probe, tick};
 use arduino_hal::pac::CPU;
@@ -203,19 +214,31 @@ pub extern "C" fn yield_now() {
 /// runtime. The CPU has pushed the interrupted PC and cleared I before getting here.
 /// The first instruction raises the awake pin (D26 = PA4, see probe.rs): the tick is
 /// the only interrupt enabled, so it is what ends every idle sleep.
+///
+/// It saves and restores the frame exactly as `yield_now` does and ends in `ret`, not
+/// `reti`: `on_tick` has set I in the saved SREG, so the restore turns interrupts back
+/// on. A task the tick suspended therefore resumes the same way from either path, with
+/// no `reti` (see the top of this file for why that matters on this chip).
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn __vector_17() {
-    naked_asm!("sbi 0x02, 4", "call {p}", "reti", p = sym preempt);
+    naked_asm!(
+        "sbi 0x02, 4", save_context!(), "call {f}", restore_context!(), "ret",
+        f = sym on_tick
+    );
 }
 
-#[unsafe(naked)]
-extern "C" fn preempt() {
-    naked_asm!(save_context!(), "call {f}", restore_context!(), "ret", f = sym on_tick);
-}
+/// Where `save_context` leaves the saved SREG: `sp` points at the next free byte and
+/// the 35 pushed bytes sit at `sp + 1 ..= sp + 35`, r0 (pushed first) at the top, SREG
+/// just below it.
+const SAVED_SREG: usize = 34;
+const SREG_I: u8 = 0x80;
 
 /// Runs with interrupts off and the interrupted task's state on its stack.
 extern "C" fn on_tick(sp: u16) -> u16 {
+    // SAFETY: `sp` is what `save_context` just left, so this is the saved SREG byte.
+    // The task had I set (the tick fired); give it back when the frame is restored.
+    unsafe { *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I };
     tick::advance();
     probe::toggle_tick();
     unsafe {
