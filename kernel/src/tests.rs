@@ -185,6 +185,58 @@ fn semaphore_counts_and_stops_at_255() {
     }
 }
 
+/// The current task tries to take `sem`, as the firmware's `Semaphore::take` does.
+/// True if it got one at once; false if it blocked.
+fn take(s: &mut Sched<6>, id: usize, sem: &Semaphore) -> bool {
+    run(s, id);
+    !unsafe { s.take(sem) }
+}
+
+fn give(s: &mut Sched<6>, id: usize, sem: &Semaphore) -> bool {
+    run(s, id);
+    unsafe { s.give(sem) }
+}
+
+#[test]
+fn take_blocks_at_zero_and_give_wakes_the_waiter() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let sem = Semaphore::new(1);
+    assert!(take(&mut s, 1, &sem), "the count was 1");
+    assert!(!take(&mut s, 2, &sem), "now it is 0: task 2 waits");
+    assert_eq!((s.state[2], s.waiting_on[2], unsafe { sem.waiters() }), (State::Blocked, sem.chan(), 1));
+    assert!(give(&mut s, 1, &sem), "task 2 (priority 3) outranks task 1");
+    assert_eq!((s.state[2], unsafe { sem.waiters() }, unsafe { sem.count() }), (State::Ready, 0, 1));
+    assert!(take(&mut s, 2, &sem), "woken, task 2 takes the one given");
+}
+
+#[test]
+fn give_with_nobody_waiting_only_counts() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let sem = Semaphore::new(0);
+    // A task blocked on the semaphore's channel without counting itself as a waiter
+    // can't happen through `take`; here it shows that `give` doesn't scan for one.
+    run(&mut s, 3);
+    unsafe { s.block(sem.chan()) };
+    assert!(!give(&mut s, 1, &sem));
+    assert_eq!((s.state[3], unsafe { sem.count() }), (State::Blocked, 1));
+}
+
+#[test]
+fn a_woken_waiter_that_finds_it_taken_waits_and_counts_again() {
+    let mut s = sched([1, 2, 2, 1, 1]);
+    let sem = Semaphore::new(0);
+    assert!(!take(&mut s, 2, &sem));
+    assert!(!take(&mut s, 3, &sem));
+    assert_eq!(unsafe { sem.waiters() }, 2);
+    assert!(give(&mut s, 1, &sem), "both waiters are woken; they outrank task 1");
+    assert_eq!((s.state[2], s.state[3], unsafe { sem.waiters() }), (State::Ready, State::Ready, 0));
+    assert!(take(&mut s, 2, &sem), "task 2 runs first and takes the one given");
+    assert!(!take(&mut s, 3, &sem), "task 3 finds 0 again and waits");
+    assert_eq!(unsafe { sem.waiters() }, 1);
+    assert!(give(&mut s, 2, &sem) == false, "task 3 has the same priority as task 2");
+    assert_eq!(s.state[3], State::Ready);
+}
+
 // --- mutexes -------------------------------------------------------------------------
 
 /// The current task tries to lock `m`; if it has to wait, it blocks on `m` the way the

@@ -31,7 +31,7 @@ t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65
 BENCH_LOG = """\
 mega-rtos bench: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 bench: yield round trip min 676 avg 690 max 966 cycles over 1000 rounds (timer read 14 cycles)
-bench: uncontended semaphore take+give min 106, mutex lock+unlock min 75 cycles over 1000 rounds
+bench: uncontended semaphore take+give min 49, mutex lock+unlock min 75 cycles over 1000 rounds
 bench: yield round trip min 674 avg 688 max 964 cycles over 1000 rounds (timer read 14 cycles)
 """
 
@@ -164,7 +164,7 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["round_trip_cycles_min"], 674)
         self.assertEqual(metrics["round_trip_cycles_max"], [966, 964])
         self.assertEqual(metrics["per_switch_us_min"], 21.06)
-        self.assertEqual(metrics["semaphore_take_give_cycles_min"], 106)
+        self.assertEqual(metrics["semaphore_take_give_cycles_min"], 49)
         self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 75)
         self.assertTrue(all(checks.values()), checks)
 
@@ -172,7 +172,7 @@ class TestHilParsers(unittest.TestCase):
         log = [l for l in BENCH_LOG.splitlines() if "uncontended" not in l]
         _, checks = hil.check_bench(log)
         self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])
-        self.assertFalse(checks["semaphore take+give <= 120 cycles"])
+        self.assertFalse(checks["semaphore take+give <= 60 cycles"])
 
     def test_gates_catch_the_earlier_slow_versions(self):
         # Each of these is a number the board really printed before a fix.
@@ -183,6 +183,8 @@ class TestHilParsers(unittest.TestCase):
         self.assertFalse(checks["slowest round <= 1050 cycles"])  # M6, before tickless idle
         _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 75", "lock+unlock min 154").splitlines())
         self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])  # before the waiter count
+        _, checks = hil.check_bench(BENCH_LOG.replace("take+give min 49", "take+give min 106").splitlines())
+        self.assertFalse(checks["semaphore take+give <= 60 cycles"])  # before its waiter count
         _, checks = hil.check_demo(DEMO_LOG.replace("worst 52 us", "worst 156 us").splitlines())
         self.assertFalse(checks["worst wake latency <= 150 us"])  # before the `% TASKS` fix
         _, checks = hil.check_demo(DEMO_LOG.replace("busy 0.43%", "busy 2.50%").splitlines())

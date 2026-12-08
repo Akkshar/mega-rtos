@@ -375,19 +375,18 @@ impl Semaphore {
     }
 
     pub fn take(&self) {
+        // SAFETY: only tasks take, so current is a task id; interrupts are off.
         interrupt::free(|_| unsafe {
-            while !self.0.try_take() {
-                block_on(self.0.chan()); // resumes here once a `give` has woken us
+            while k().take(&self.0) {
+                yield_now(); // blocked; resumes here once a `give` has woken us
             }
         });
     }
 
     pub fn give(&self) {
+        // SAFETY: only tasks give, so current is a task id; interrupts are off.
         interrupt::free(|_| unsafe {
-            self.0.add();
-            let k = k();
-            // SAFETY: only tasks give, so current is a task id.
-            if k.wake(self.0.chan(), k.current_prio()) {
+            if k().give(&self.0) {
                 yield_now();
             }
         });

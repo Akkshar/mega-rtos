@@ -206,7 +206,7 @@ Each milestone ends with a number you measured, not just "it works".
 
   | Mode | Gates | Now |
   |---|---|---|
-  | bench | round trip min ≤ 720 cycles, slowest round ≤ 1 050, semaphore take+give ≤ 120, mutex lock+unlock ≤ 90 | 664, 950, 109, 74 |
+  | bench | round trip min ≤ 720 cycles, slowest round ≤ 1 050, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90 | 664, 950, 49, 74 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
   | demo | busy ≤ 2 %, worst wake after a give ≤ 150 µs, ≤ 30 ticks/s | 1.1 %, 100 µs, 22 |
 
@@ -506,9 +506,9 @@ Uncontended, from the `bench` build's cycle counter (minimum over 1 000 rounds):
 
 The first `unlock` always scanned every task for waiters. A one-byte waiter count per mutex skips
 that when nobody waits, which is safe: unlocking can't change any priority then, because any boost
-the owner has comes from waiters on its other mutexes, who still wait. The uncontended mutex is now
-cheaper than the semaphore, whose `give` still scans every task in `wake` (it could take the same
-shortcut).
+the owner has comes from waiters on its other mutexes, who still wait. The uncontended mutex was
+then cheaper than the semaphore, whose `give` still scanned every task in `wake`. The semaphore has
+since taken the same shortcut: 49 cycles ([The kernel crate](#the-kernel-crate)).
 
 Contended, `high` runs for 36–39 µs between its two picks: it asks, finds the lock taken, lends its
 priority and blocks. In the demo, with `SERIAL_LOCK` as a mutex, all 9 hil checks still pass and
@@ -630,6 +630,13 @@ opposite (`u8` made `pick` worse), so the lesson stands: check the disassembly. 
 stamps change the code around them, which is why it shows `pick` 3 cycles slower while the plain
 build's round trip got 10 faster. `bench-preempt`: tick → next task running 28.92 µs (29.0
 before). The demo passes all its hil checks.
+
+**The semaphore's shortcut.** With the decisions testable on the PC, the semaphore got the mutex's
+waiter count. `take` counts itself in before it blocks, and `give` scans the tasks only when the
+count isn't 0, then sets it back to 0: `wake` readies every waiter, and one that finds the
+semaphore taken again counts itself again. Three new tests cover it, and leaving out either the
+count or the reset makes two of them fail. Uncontended take + give went from 109 to **49** cycles,
+now cheaper than the mutex's 74, and its hil gate from 120 to 60.
 
 ## Measuring (M6) and testing (M7)
 

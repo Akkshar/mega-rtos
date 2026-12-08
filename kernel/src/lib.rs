@@ -228,6 +228,45 @@ impl<const N: usize> Sched<N> {
         outranked
     }
 
+    /// The current task takes one from `s` if its count isn't 0 (false: done). Otherwise
+    /// it blocks on `s` and counts itself as a waiter (true): the caller switches away and
+    /// calls this again once a `give` has woken it.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and nothing else may touch `s` meanwhile.
+    #[inline(always)]
+    pub unsafe fn take(&mut self, s: &Semaphore) -> bool {
+        unsafe {
+            if s.try_take() {
+                return false;
+            }
+            *s.waiters.get() += 1;
+            self.block(s.chan());
+        }
+        true
+    }
+
+    /// Adds one to `s` and wakes the tasks waiting for it. True if one of them outranks
+    /// the current task, which should then switch.
+    ///
+    /// With nobody waiting there is nothing to wake, and the scan over the tasks is
+    /// skipped (the mutex's shortcut). `wake` readies every waiter, so the count goes back
+    /// to 0; a woken task that finds the semaphore taken again counts itself again.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and nothing else may touch `s` meanwhile.
+    #[inline(always)]
+    pub unsafe fn give(&mut self, s: &Semaphore) -> bool {
+        unsafe {
+            s.add();
+            if *s.waiters.get() == 0 {
+                return false;
+            }
+            *s.waiters.get() = 0;
+            self.wake(s.chan(), self.current_prio())
+        }
+    }
+
     /// The current task's priority.
     ///
     /// # Safety
@@ -347,19 +386,20 @@ impl<const N: usize> Default for Sched<N> {
     }
 }
 
-/// A counting semaphore's count. The firmware's `sched::Semaphore` wraps it with the
-/// blocking: `take` waits on `chan()` while `try_take` fails, `give` adds one and wakes
-/// the tasks waiting on `chan()`.
+/// A counting semaphore's count and waiter count. [`Sched::take`] and [`Sched::give`]
+/// do the rest; the firmware's `sched::Semaphore` wraps them with the switching.
 pub struct Semaphore {
     count: UnsafeCell<u8>,
+    /// How many tasks are blocked on it. With none, `give` skips its scan over the tasks.
+    waiters: UnsafeCell<u8>,
 }
 
-// SAFETY: `count` is only touched with interrupts off (the `unsafe` methods say so).
+// SAFETY: both fields are only touched with interrupts off (the `unsafe` methods say so).
 unsafe impl Sync for Semaphore {}
 
 impl Semaphore {
     pub const fn new(count: u8) -> Self {
-        Semaphore { count: UnsafeCell::new(count) }
+        Semaphore { count: UnsafeCell::new(count), waiters: UnsafeCell::new(0) }
     }
 
     /// Its wait channel: its own address.
@@ -397,6 +437,14 @@ impl Semaphore {
     /// Nothing else may touch the count meanwhile.
     pub unsafe fn count(&self) -> u8 {
         unsafe { *self.count.get() }
+    }
+
+    /// How many tasks wait for it (for tests).
+    ///
+    /// # Safety
+    /// Nothing else may touch the semaphore meanwhile.
+    pub unsafe fn waiters(&self) -> u8 {
+        unsafe { *self.waiters.get() }
     }
 }
 

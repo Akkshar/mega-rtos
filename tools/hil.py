@@ -38,8 +38,9 @@ GATES = {
     "round_trip_min_cycles": 720,
     # bench: the slowest round in a report, the one the tick interrupt lands in. 950 now.
     "round_trip_max_cycles": 1050,
-    # bench: uncontended semaphore take + give, 109 now.
-    "semaphore_cycles": 120,
+    # bench: uncontended semaphore take + give, 49 now; 106-109 while every give scanned
+    # the tasks for waiters.
+    "semaphore_cycles": 60,
     # bench: uncontended mutex lock + unlock, 74 now; 154 without the waiter count's fast path.
     "mutex_cycles": 90,
     # demo: consumer's worst wake-up after the producer's give, 96 us now.
