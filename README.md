@@ -208,9 +208,9 @@ Each milestone ends with a number you measured, not just "it works".
 
   | Mode | Gates | Now |
   |---|---|---|
-  | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110 | 609, 899, 47, 74, 91 |
-  | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
-  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.3 %, 124 µs, 26, 68 µs |
+  | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110 | 609, 899, 47, 70, 90 |
+  | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
+  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.3 %, 124 µs, 25, 72 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -911,6 +911,109 @@ The UART handlers and `wake_from_isr` together came out 10 B smaller. The extra 
 new line's text. The `bench`, `bench-detail` and `bench-preempt` images are byte-identical to
 before, because they keep the polled UART. All four hil modes pass, and the demo has 14 checks now.
 
+## Blocking with a timeout
+
+Until now every wait was forever: `take`, `lock`, `send` and `receive` returned only once they had
+what they waited for. FreeRTOS gives each of them an `xTicksToWait`. Here they get a `_timeout`
+twin that takes milliseconds: `Semaphore::take_timeout`, `Mutex::lock_timeout`,
+`Queue::send_timeout` and `Queue::receive_timeout`. Each returns `false` (or `None`) if the time ran
+out first. The deadline is the tick `now + ms`, and the current tick is already under way, so the
+wait lasts between `ms − 1` and `ms` ms, as in FreeRTOS. A timeout of 0 only tries.
+
+**A timed wait is a wait plus a sleep.** The task is Blocked on its wait channel as before, and it
+also goes on the sorted sleeper list with its deadline, flagged `timed`. Nothing new wakes it: the
+tick's `wake_due` and tickless idle's `NEXT_WAKE` already handle deadlines. Whichever comes first
+undoes the other, with interrupts off, so they can't both happen:
+
+- **What it waited for comes first.** `wake` (a give, a send, a receive) or `unlock`'s handover
+  finds `timed` set and takes the task off the sleeper list (`cancel_timeout`). If it was the head,
+  `next_wake` moves to the new head. If the list is now empty, `next_wake` stays where it was, and
+  the only cost is one tick that finds nothing due.
+- **The deadline comes first.** The tick pops the task like any sleeper, but it is still counted
+  in the object's waiter count, and a mutex waiter is still lending its priority. The kernel finds
+  the count from the wait channel alone, because every object's channel is now the address of its
+  own count: it takes the task back out and makes it Ready. For a mutex, `give_back` then lowers
+  the owner to what it is still due: its own priority, or the highest priority still waiting for a
+  mutex it holds. It does the same down the chain of owners and stops at the first one that
+  doesn't change. FreeRTOS's `vTaskPriorityDisinheritAfterTimeout` only fixes the direct owner,
+  just as its `lock` only raises the direct owner. Last, the tick checks again whether a Ready task
+  now outranks the running one. That running task may be the owner that just lost a lent
+  priority, which is exactly the case the inversion build shows below.
+
+The task side is a loop in `src/sched.rs`. `take_until` either takes the semaphore (`Done`), says
+the deadline has passed (`TimedOut`), or blocks (`Waiting`), and then the task yields and asks
+again. A semaphore's waiters are all woken and try again, so asking again is the normal path. A
+mutex is handed over, so after the yield `lock_timeout` only checks whether it now holds it.
+
+**Keeping it off the tick's hot path.** `wake_sleepers` is called from the tick interrupt, and like
+a handler it pays for every register it uses, on every path. The first version undid a timed-out
+wait right inside `wake_due`'s pop loop. The call in the loop made the compiler keep the loop's
+values in callee-saved registers, so it saved 11 instead of 8. Now the loop only notes that a
+deadline came due. A cold, out-of-line `time_out_due` undoes the waits after the loop, finding them
+by `timed`, Blocked and a passed deadline. That leaves 9 saved registers. Counted along the path in
+the disassembly, a tick that wakes one sleeper costs 194 cycles instead of 177, and a tick that
+wakes nobody 116 instead of 107. A wake (`give`, `send`, the receive interrupt's) checks one flag
+per woken task.
+
+The inversion build showed one more cost, in the test itself. Inlined into `high`, the two timeout
+loops grew its stack frame past 63 bytes, the most an AVR load reaches from the frame pointer in one
+instruction. Every local beyond that took `in`, `adiw`, `ldd`, `sbiw`, `out`, and the analyser saw
+`high`'s share of the old rounds grow by 2.7 µs. The timeout rounds now go through their own
+`#[inline(never)]` function.
+
+**Testing it.** Eight new host tests (40 in all) cover:
+
+- a timed wait sits on the sleeper list, and a give cancels its deadline;
+- a deadline that comes first undoes the wait, and a zero timeout only tries;
+- an early wake unlinks a task from the middle of the list, and cancelling the last one keeps
+  `next_wake`;
+- queue deadlines on both sides leave their own waiter count;
+- a lock timeout gives the lent priority back, and the same tick sees that the running owner is now
+  outranked;
+- along a chain of owners, a timeout gives back only what it lent and keeps what other waiters
+  lend;
+- `unlock` hands over to a timed waiter and cancels its deadline.
+
+Fourteen deliberate mutations each fail at least one of them. Among them: a wake or a handover that
+leaves the deadline set, a cancel that leaves `next_wake` or the list's links behind, a timeout
+that leaves the waiter counted or keeps the lent priority, a `give_back` that stops at the direct
+owner or forgets what other waiters lend, a tick that doesn't check again who outranks the running
+task, a `receive_until` that blocks past its deadline.
+
+On the board, the inversion build takes turns between four kinds of rounds: the semaphore and the
+mutex as before, then both again with a 1 ms timeout. `high` asks at t0 + 1 ms while `low` holds the
+lock for 3 ms, so it must give up at t0 + 2, the same tick that wakes `medium`. hil checks that
+`high` gave up in every timeout round, not before the deadline, and within 1 100 µs. It also checks
+that `low` is back at priority 1 right after `high` gave up on its mutex. Otherwise `low` would
+still be running at 3 for a lock nobody wants, and keeping `medium` out. A test build whose timeout
+skipped `give_back` printed `low then at prio 3` and failed that check. Because `low` never dropped
+back, five other checks failed with it: the later rounds went wrong too.
+
+| On the board | before timeouts | **with timeouts** |
+|---|---|---|
+| `bench`: round trip min / slowest, cycles | 609 / 899 | 609 / 899 |
+| `bench`: semaphore / mutex / queue, cycles | 47 / 74 / 91 | 47 / **70 / 90** |
+| `bench-preempt`: tick → next task running, median (analyser) | 31.33 µs | 31.29 µs |
+| demo: receive interrupt → `shell` chosen, median of 8 keys (analyser) | 63.75 µs | 64.50 µs |
+| demo: transmit interrupt (room again) → `shell` chosen, median (analyser) | 56.25 µs | 56.75 µs |
+| demo: key → `shell` running (the firmware's 4 µs stamp) | 68 µs | 72 µs |
+| demo: busy, `consumer` after a send, last / worst | 1.28 %, 84 / 124 µs | 1.28 %, 88 / 124 µs |
+| inversion: `high` waits behind the semaphore / mutex (stamp) | 22 672 / 2 180 µs | 22 676 / 2 184 µs |
+| inversion: the same on the analyser | 22 856.5 / 2 200.5 µs | 22 860.3 / 2 203.7 µs |
+| inversion: `high` gives up after 1 ms, semaphore / mutex (stamp) | – | 1 024 / 1 032 µs |
+| inversion: the same on the analyser, all 10 timeout rounds | – | 1 028.8–1 034.8 µs |
+| flash / RAM: demo, bench | 18 608 / 2 924, 8 634 / 1 380 B | 19 488 / 2 930, 9 416 / 1 384 B |
+
+The bench's mutex and queue got 4 and 1 cycles faster only because the registers came out
+differently; no instruction on their path is new. The old inversion rounds are 3–4 µs slower on the
+analyser: the tick that wakes `medium` inside the wait (+17 cycles), the unlock or give (a flag
+check), and less than 1 µs in `high`. Giving up takes about 30 µs past the deadline tick:
+`wake_sleepers`, `time_out_due` (with `give_back` for the mutex, 6 µs more), and the switch.
+Every image carries this code whether it uses timeouts or not: about 800 B of flash, a flag per
+task, and the tick's 9–17 cycles. FreeRTOS makes features like this optional (`INCLUDE_…`); here a
+cargo feature could do the same if it ever matters. All five hil modes pass (demo, bench, preempt,
+inversion, overflow), and the inversion mode has 12 checks now.
+
 ## Measuring (M6) and testing (M7)
 
 | Analyser channel (silkscreen) | Mega pin | Signal |
@@ -948,7 +1051,8 @@ python tools/la.py analyze target/la/demo.vcd
 # 12 MHz works for short captures (0.083 us per sample, about 1.3 CPU cycles).
 python tools/la.py capture --out target/la/preempt.vcd --seconds 0.5 --rate 12m
 python tools/la.py analyze --preempt target/la/preempt.vcd
-# With the inversion build on the board: high's wait for the lock in every round, and what ran meanwhile
+# With the inversion build on the board: high's wait for the lock in every round (the timeout
+# rounds apart), and what ran meanwhile
 python tools/la.py capture --out target/la/inversion.vcd
 python tools/la.py analyze --inversion target/la/inversion.vcd
 

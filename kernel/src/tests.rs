@@ -525,3 +525,170 @@ fn send_from_isr_before_the_first_switch_wakes_but_never_asks_for_one() {
     assert_eq!(send_from_isr(&mut s, 6, &q, 4), Some(false));
     assert_eq!(s.state[2], State::Ready);
 }
+
+// --- deadlines -------------------------------------------------------------------------
+
+fn take_until(s: &mut Sched<6>, id: usize, sem: &Semaphore, deadline: u32, now: u32) -> Timed<()> {
+    run(s, id);
+    unsafe { s.take_until(sem, deadline, now) }
+}
+
+fn lock_until(s: &mut Sched<6>, id: usize, m: &Mutex, deadline: u32, now: u32) -> Timed<()> {
+    run(s, id);
+    unsafe { s.lock_until(m, deadline, now) }
+}
+
+/// The tick at `now`, landing while task `id` runs (it passes the running priority).
+fn tick(s: &mut Sched<6>, id: usize, now: u32) -> bool {
+    run(s, id);
+    let prio = s.prio[id];
+    unsafe { s.wake_due(now, prio) }
+}
+
+#[test]
+fn a_timed_wait_is_on_the_sleeper_list_and_a_give_cancels_its_deadline() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let sem = Semaphore::new(0);
+    assert_eq!(take_until(&mut s, 1, &sem, 10, 0), Timed::Waiting);
+    sleep(&mut s, 2, 20);
+    assert_eq!((s.state[1], s.timed[1], unsafe { sem.waiters() }), (State::Blocked, true, 1));
+    assert_eq!((sleepers(&s), s.next_wake), (vec![1, 2], 10));
+    assert!(!give(&mut s, 3, &sem));
+    assert_eq!((s.state[1], s.timed[1], unsafe { sem.waiters() }), (State::Ready, false, 0));
+    assert_eq!((sleepers(&s), s.next_wake), (vec![2], 20), "off the list; next_wake moves on");
+    assert_eq!(take_until(&mut s, 1, &sem, 10, 1), Timed::Done(()));
+    assert!(!tick(&mut s, 3, 10), "its old deadline does nothing now");
+    assert_eq!((s.state[1], unsafe { sem.count() }), (State::Ready, 0));
+}
+
+#[test]
+fn a_deadline_that_comes_first_undoes_the_wait() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let sem = Semaphore::new(0);
+    assert_eq!(take_until(&mut s, 2, &sem, 10, 0), Timed::Waiting);
+    assert_eq!(take_until(&mut s, 3, &sem, 30, 0), Timed::Waiting);
+    assert_eq!(unsafe { sem.waiters() }, 2);
+    assert!(!tick(&mut s, 1, 9));
+    assert!(tick(&mut s, 1, 10), "task 2 (priority 3) gave up and outranks task 1");
+    assert_eq!((s.state[2], s.waiting_on[2], s.timed[2]), (State::Ready, null(), false));
+    assert_eq!(unsafe { sem.waiters() }, 1, "it left the count; task 3 still waits");
+    assert_eq!((sleepers(&s), s.next_wake), (vec![3], 30));
+    assert_eq!(take_until(&mut s, 2, &sem, 10, 10), Timed::TimedOut, "back in task 2: give up");
+    assert!(!give(&mut s, 1, &sem), "the count says one waits: the scan finds task 3");
+    assert_eq!((s.state[3], sleepers(&s)), (State::Ready, vec![]));
+    assert_eq!(take_until(&mut s, 3, &sem, 30, 11), Timed::Done(()));
+}
+
+#[test]
+fn a_zero_timeout_only_tries() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let sem = Semaphore::new(0);
+    assert_eq!(take_until(&mut s, 1, &sem, 5, 5), Timed::TimedOut);
+    assert_eq!((s.state[1], unsafe { sem.waiters() }, sleepers(&s)), (State::Ready, 0, vec![]));
+    unsafe { sem.add() };
+    assert_eq!(take_until(&mut s, 1, &sem, 5, 5), Timed::Done(()));
+}
+
+#[test]
+fn an_early_wake_unlinks_from_the_middle_and_the_last_keeps_next_wake() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let (q, r) = (Queue::<u16, 3>::new(), Queue::<u16, 3>::new());
+    sleep(&mut s, 1, 10);
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.receive_until(&q, 20, 0) }, Timed::Waiting);
+    sleep(&mut s, 3, 30);
+    assert_eq!(send(&mut s, 4, &q, 7), Some(false));
+    assert_eq!((sleepers(&s), s.next_wake), (vec![1, 3], 10), "task 2 left the middle");
+    // Alone on the list and woken: the list is empty, next_wake stays at its deadline,
+    // and the tick at that time finds nobody and moves it FAR ahead.
+    let mut s = sched([1, 1, 1, 1, 1]);
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.receive_until(&r, 20, 0) }, Timed::Waiting);
+    assert_eq!(send(&mut s, 4, &r, 7), Some(false));
+    assert_eq!((sleepers(&s), s.next_wake), (vec![], 20));
+    assert!(!tick(&mut s, 4, 20));
+    assert_eq!(s.next_wake, 20 + FAR);
+}
+
+#[test]
+fn queue_deadlines_leave_their_own_counts() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let q = Queue::<u16, 3>::new();
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.receive_until(&q, 10, 0) }, Timed::Waiting);
+    assert_eq!(unsafe { q.waiters() }, (1, 0));
+    assert!(!tick(&mut s, 1, 10));
+    assert_eq!((s.state[2], unsafe { q.waiters() }), (State::Ready, (0, 0)));
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.receive_until(&q, 10, 10) }, Timed::TimedOut, "back in task 2: give up");
+    assert_eq!((s.state[2], unsafe { q.waiters() }), (State::Ready, (0, 0)));
+    for i in 0..3 {
+        assert_eq!(send(&mut s, 1, &q, i), Some(false), "no receiver counted: no scan");
+    }
+    run(&mut s, 1);
+    assert_eq!(unsafe { s.send_until(&q, 3, 20, 10) }, Timed::Waiting, "full: waits for room");
+    assert_eq!(unsafe { q.waiters() }, (0, 1));
+    assert!(!tick(&mut s, 2, 20));
+    assert_eq!((s.state[1], unsafe { q.waiters() }), (State::Ready, (0, 0)));
+    run(&mut s, 1);
+    assert_eq!(unsafe { s.send_until(&q, 3, 20, 20) }, Timed::TimedOut);
+    let out: Vec<u16> = (0..3).map(|_| receive(&mut s, 2, &q).unwrap().0).collect();
+    assert_eq!(out, [0, 1, 2], "the item that timed out never went in");
+}
+
+#[test]
+fn a_lock_timeout_gives_the_lent_priority_back_and_the_tick_sees_it() {
+    // low (1) holds the lock; high (3) waits for it with a deadline at 10, the tick at
+    // which medium (2) wakes too: the inversion build's timeout rounds.
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let m = Mutex::new();
+    assert!(lock(&mut s, 1, &m));
+    sleep(&mut s, 2, 10);
+    assert_eq!(lock_until(&mut s, 3, &m, 10, 1), Timed::Waiting);
+    assert_eq!((s.prio[1], unsafe { m.waiters() }), (3, 1));
+    // low runs at 3. Compared with that, high (3) and medium (2) outrank nobody; only
+    // after taking the boost back does the tick see that both outrank low.
+    assert!(tick(&mut s, 1, 10));
+    assert_eq!((s.prio[1], s.state[3], s.wants[3], unsafe { m.waiters() }), (1, State::Ready, null(), 0));
+    assert_eq!(s.state[2], State::Ready);
+    run(&mut s, 3);
+    assert!(!unsafe { s.holds(&m) });
+    assert_eq!(lock_until(&mut s, 3, &m, 10, 10), Timed::TimedOut, "the last try finds it held");
+    assert!(!unlock(&mut s, 1, &m), "nobody waits any more");
+    assert_eq!(unsafe { m.owner() }, NONE);
+}
+
+#[test]
+fn a_timeout_gives_back_along_the_chain_but_keeps_what_others_lend() {
+    // Task 1 holds m2; task 2 holds m1 and waits for m2; task 4 (priority 2) waits for m2
+    // too; task 3 (priority 4) waits for m1 with a deadline, lending 4 to task 2 and, down
+    // the chain, to task 1.
+    let mut s = sched([1, 1, 4, 2, 1]);
+    let (m1, m2) = (Mutex::new(), Mutex::new());
+    assert!(lock(&mut s, 1, &m2));
+    assert!(lock(&mut s, 2, &m1));
+    assert!(!lock(&mut s, 2, &m2), "task 2 waits");
+    assert!(!lock(&mut s, 4, &m2), "task 4 waits");
+    assert_eq!(lock_until(&mut s, 3, &m1, 10, 0), Timed::Waiting);
+    assert_eq!((s.prio[1], s.prio[2]), (4, 4));
+    tick(&mut s, 5, 10);
+    assert_eq!(s.prio[2], 1, "task 2: nobody waits for m1 any more");
+    assert_eq!(s.prio[1], 2, "task 1: task 4 still waits for m2");
+    assert_eq!(unsafe { (m1.waiters(), m2.waiters()) }, (0, 2));
+}
+
+#[test]
+fn unlock_hands_over_to_a_timed_waiter_and_cancels_its_deadline() {
+    let mut s = sched([1, 1, 3, 1, 1]);
+    let m = Mutex::new();
+    assert!(lock(&mut s, 1, &m));
+    assert_eq!(lock_until(&mut s, 3, &m, 10, 0), Timed::Waiting);
+    assert!(unlock(&mut s, 1, &m), "task 3 (priority 3) gets it and outranks task 1");
+    assert_eq!((unsafe { m.owner() }, s.state[3], s.timed[3], sleepers(&s)), (3, State::Ready, false, vec![]));
+    run(&mut s, 3);
+    assert!(unsafe { s.holds(&m) });
+    // Had the deadline stayed on the list, this tick would take task 3 out of a waiter
+    // count it is no longer in.
+    assert!(!tick(&mut s, 3, 10));
+    assert_eq!((unsafe { m.waiters() }, unsafe { m.owner() }), (0, 3));
+}

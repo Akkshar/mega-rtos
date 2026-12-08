@@ -44,7 +44,7 @@ jobs:
           --elf target/fw/mega-rtos-bench.elf --mode bench
           --log target/hil/bench.log > target/hil/bench.json
 
-      - name: Priority inversion, semaphore vs mutex, on the board
+      - name: Priority inversion (semaphore vs mutex) and lock timeouts, on the board
         run: >
           uv run --no-project --with pyserial python tools/hil.py
           --elf target/fw/mega-rtos-inversion.elf --mode inversion

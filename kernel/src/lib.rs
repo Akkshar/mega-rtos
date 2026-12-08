@@ -1,6 +1,7 @@
 //! mega-rtos's scheduling decisions as plain code over plain data: which task runs next,
 //! the sorted list of sleepers, wait channels, semaphore counts, mutex ownership with
-//! priority inheritance, and message queues (with a send for interrupt handlers).
+//! priority inheritance, message queues (with a send for interrupt handlers), and
+//! deadlines on every blocking call.
 //! Nothing here touches registers, interrupts or stacks, so it builds and is unit-tested
 //! on a PC (`cargo test`, see the README).
 //!
@@ -33,6 +34,26 @@ pub enum State {
     Blocked,
 }
 
+/// What a blocking call with a deadline did (`take_until`, `lock_until`, `send_until`,
+/// `receive_until`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Timed<T> {
+    /// It went through, with what the call without a deadline returns.
+    Done(T),
+    /// The current task now waits: Blocked, and on the sleeper list until the deadline.
+    /// The caller switches away and, once woken by either, calls again.
+    Waiting,
+    /// It couldn't go through and the deadline has come: give up.
+    TimedOut,
+}
+
+/// Whether tick `deadline` has come at tick `now`. Like the sleeper list, this takes the
+/// signed difference, so it keeps working across the u32 wrap.
+#[inline(always)]
+pub fn passed(now: u32, deadline: u32) -> bool {
+    now.wrapping_sub(deadline) as i32 >= 0
+}
+
 /// The scheduler's state for `N` tasks. Task ids are `0..N`; `current == N` means the
 /// boot context, before the first switch.
 ///
@@ -61,8 +82,15 @@ pub struct Sched<const N: usize> {
     pub sleepers: usize,
     pub next_sleeper: [usize; N],
     /// The head's deadline, or `FAR` ticks ahead when nobody sleeps. The tick compares
-    /// the time with this one value and does nothing else unless it has come.
+    /// the time with this one value and does nothing else unless it has come. It is
+    /// never later than the head's deadline, but it can be earlier: when a wake-up takes
+    /// the last task off the list (`cancel_timeout`), it stays, and the tick finds the
+    /// list empty at that time and sets it `FAR` ahead.
     pub next_wake: u32,
+    /// Whether each Blocked task also has a deadline (a `*_until` call). Then it is on the
+    /// sleeper list too, and whichever comes first takes it off both: a wake-up cancels
+    /// the deadline (`cancel_timeout`), and the deadline undoes the wait (`time_out`).
+    pub timed: [bool; N],
 }
 
 impl<const N: usize> Sched<N> {
@@ -78,6 +106,7 @@ impl<const N: usize> Sched<N> {
             sleepers: NONE,
             next_sleeper: [NONE; N],
             next_wake: FAR,
+            timed: [false; N],
         }
     }
 
@@ -175,14 +204,17 @@ impl<const N: usize> Sched<N> {
     }
 
     /// At tick `now`: pops every task whose deadline has come off the front of the
-    /// sleeper list and makes it Ready, then points `next_wake` at the new head. True if
-    /// a woken task outranks `prio`, the running task's.
+    /// sleeper list and makes it Ready, then points `next_wake` at the new head. A Blocked
+    /// task whose deadline came first has its wait undone (`time_out`). True if a woken
+    /// task outranks `prio`, the running task's.
     ///
     /// # Safety
-    /// The list may link only task ids (`Sched` keeps that).
+    /// The list may link only task ids (`Sched` keeps that), and `current` must be a task
+    /// id.
     #[inline(always)]
     pub unsafe fn wake_due(&mut self, now: u32, prio: u8) -> bool {
         let mut outranked = false;
+        let mut timed_out = false;
         while self.sleepers != NONE {
             let t = self.sleepers;
             unsafe { assert_unchecked(t < N) };
@@ -190,8 +222,15 @@ impl<const N: usize> Sched<N> {
                 break; // sorted: everyone after this one is due later still
             }
             self.sleepers = self.next_sleeper[t];
-            self.state[t] = State::Ready;
-            outranked |= self.prio[t] > prio;
+            if self.timed[t] {
+                // A deadline: undone after the loop. A call in here would make this loop
+                // keep its values in callee-saved registers, which every tick that wakes
+                // a sleeper would then save and restore (3 more, measured).
+                timed_out = true;
+            } else {
+                self.state[t] = State::Ready;
+                outranked |= self.prio[t] > prio;
+            }
         }
         self.next_wake = if self.sleepers == NONE {
             now.wrapping_add(FAR)
@@ -199,7 +238,31 @@ impl<const N: usize> Sched<N> {
             unsafe { assert_unchecked(self.sleepers < N) };
             self.wake_at[self.sleepers]
         };
+        if timed_out {
+            outranked = unsafe { self.time_out_due(now) };
+        }
         outranked
+    }
+
+    /// For `wake_due`, which found deadlines of Blocked tasks among the due ones and has
+    /// taken them off the list: undoes those waits (`time_out`). They are exactly the
+    /// Blocked tasks with a deadline (`timed`) that has passed. Every task still on the
+    /// list is due later, and a task popped earlier no longer has `timed` set. Then says
+    /// whether a Ready task outranks the current one. A timeout can take a lent priority
+    /// back from the running task itself, so the priority `wake_due` was given may be
+    /// out of date.
+    ///
+    /// # Safety
+    /// `current` must be a task id; as for `time_out`.
+    #[inline(never)]
+    #[cold]
+    unsafe fn time_out_due(&mut self, now: u32) -> bool {
+        for t in 0..N {
+            if self.timed[t] && self.state[t] == State::Blocked && passed(now, self.wake_at[t]) {
+                unsafe { self.time_out(t) };
+            }
+        }
+        unsafe { self.outranked() }
     }
 
     /// Marks the current task Blocked on wait channel `chan`. The caller switches away
@@ -215,6 +278,24 @@ impl<const N: usize> Sched<N> {
         self.waiting_on[id] = chan;
     }
 
+    /// Like `block`, but only until tick `deadline`: the task goes on the sleeper list
+    /// too. `chan` must be the address of the waiter count the task has just counted
+    /// itself in (every kernel object waits on its own count's address), because a
+    /// timeout takes it back out of that count (`time_out`).
+    ///
+    /// # Safety
+    /// `current` must be a task id.
+    #[inline(always)]
+    unsafe fn block_until(&mut self, chan: *const (), deadline: u32) {
+        let id = self.current;
+        unsafe { assert_unchecked(id < N) };
+        self.state[id] = State::Blocked;
+        self.waiting_on[id] = chan;
+        self.wake_at[id] = deadline;
+        self.timed[id] = true;
+        unsafe { self.insert_sleeper(id, deadline) };
+    }
+
     /// Makes every task blocked on `chan` Ready. True if one of them has a higher
     /// priority than `prio`.
     #[inline(always)]
@@ -224,10 +305,112 @@ impl<const N: usize> Sched<N> {
             if self.state[t] == State::Blocked && self.waiting_on[t] == chan {
                 self.state[t] = State::Ready;
                 self.waiting_on[t] = null();
+                if self.timed[t] {
+                    unsafe { self.cancel_timeout(t) };
+                }
                 outranked |= self.prio[t] > prio;
             }
         }
         outranked
+    }
+
+    /// Task `t` got what it waited for before its deadline: takes it off the sleeper
+    /// list. Out of line, so the wake-ups of tasks without a deadline (all of them, until
+    /// something calls a `*_until`) pay only for the check of `timed`.
+    ///
+    /// # Safety
+    /// `t` must be a task id on the sleeper list.
+    #[inline(never)]
+    #[cold]
+    unsafe fn cancel_timeout(&mut self, t: usize) {
+        self.timed[t] = false;
+        let next = self.next_sleeper[t];
+        if self.sleepers == t {
+            self.sleepers = next;
+            if next != NONE {
+                unsafe { assert_unchecked(next < N) };
+                self.next_wake = self.wake_at[next];
+            }
+            return;
+        }
+        let mut p = self.sleepers;
+        while p != NONE {
+            unsafe { assert_unchecked(p < N) };
+            if self.next_sleeper[p] == t {
+                self.next_sleeper[p] = next;
+                return;
+            }
+            p = self.next_sleeper[p];
+        }
+    }
+
+    /// Task `t`'s deadline came before what it waited for: undoes its wait and makes it
+    /// Ready. It leaves the waiter count it was counted in (its channel's address, see
+    /// `block_until`). It is still counted there: a `give` or a `send` that had reset the
+    /// count would have woken it and cancelled the deadline. A task that waited for a
+    /// mutex also stops lending its priority, all the way down the chain of owners
+    /// (`give_back`). FreeRTOS does that for the direct owner only
+    /// (`vTaskPriorityDisinheritAfterTimeout`).
+    ///
+    /// # Safety
+    /// `t` must be a task id that is Blocked with a deadline (`timed`).
+    #[inline(always)]
+    unsafe fn time_out(&mut self, t: usize) {
+        self.timed[t] = false;
+        self.state[t] = State::Ready;
+        let chan = self.waiting_on[t];
+        self.waiting_on[t] = null();
+        let m = self.wants[t];
+        unsafe {
+            *(chan as *mut u8) -= 1;
+            if !m.is_null() {
+                self.wants[t] = null();
+                self.give_back(m);
+            }
+        }
+    }
+
+    /// After a waiter for `m` gave up: sets `m`'s owner to the priority it is still due
+    /// (its own, or the highest of the tasks still waiting for a mutex it holds), then
+    /// does the same for the owner of the mutex *that* task waits for, and so on. It stops
+    /// at the first owner whose priority doesn't change: everything further down the
+    /// chain depends only on the priorities above it.
+    ///
+    /// # Safety
+    /// Every mutex in `wants` must still exist; a mutex somebody waits for has an owner.
+    unsafe fn give_back(&mut self, m: *const Mutex) {
+        let mut m = m;
+        loop {
+            unsafe {
+                let owner = *(*m).owner.get();
+                assert_unchecked(owner < N);
+                let mut due = self.base_prio[owner];
+                for t in 0..N {
+                    let w = self.wants[t];
+                    if !w.is_null() && *(*w).owner.get() == owner && self.prio[t] > due {
+                        due = self.prio[t];
+                    }
+                }
+                if due == self.prio[owner] {
+                    return;
+                }
+                self.prio[owner] = due;
+                m = self.wants[owner];
+            }
+            if m.is_null() {
+                return;
+            }
+        }
+    }
+
+    /// Whether a Ready task outranks the current one.
+    ///
+    /// # Safety
+    /// `current` must be a task id.
+    #[inline(always)]
+    unsafe fn outranked(&self) -> bool {
+        let me = unsafe { self.current_prio() };
+        (0..N).any(|t| self.state[t] == State::Ready && self.prio[t] > me)
     }
 
     /// The current task takes one from `s` if its count isn't 0 (false: done). Otherwise
@@ -269,6 +452,28 @@ impl<const N: usize> Sched<N> {
         }
     }
 
+    /// `take` with a deadline: takes one from `s` if it can (`Done`). If it can't and tick
+    /// `deadline` has come at tick `now`, `TimedOut`. Otherwise the current task blocks on
+    /// `s` until `deadline` at the latest (`Waiting`): the caller switches away and calls
+    /// again once woken, by a `give` or by the deadline.
+    ///
+    /// # Safety
+    /// As for `take`.
+    #[inline(always)]
+    pub unsafe fn take_until(&mut self, s: &Semaphore, deadline: u32, now: u32) -> Timed<()> {
+        unsafe {
+            if s.try_take() {
+                return Timed::Done(());
+            }
+            if passed(now, deadline) {
+                return Timed::TimedOut;
+            }
+            *s.waiters.get() += 1;
+            self.block_until(s.chan(), deadline);
+        }
+        Timed::Waiting
+    }
+
     /// The current task's priority.
     ///
     /// # Safety
@@ -301,6 +506,40 @@ impl<const N: usize> Sched<N> {
         }
         self.wants[me] = m;
         true
+    }
+
+    /// `lock` with a deadline: takes `m` if it is free (`Done`). If another task holds it
+    /// and tick `deadline` has come at tick `now`, `TimedOut`. Otherwise it lends the owner
+    /// the current task's priority, as `lock` does, and blocks until `deadline` at the
+    /// latest (`Waiting`). The caller switches away. Once it runs again it holds `m`
+    /// (`holds`: `unlock` handed it over) or the deadline came first (`time_out` undid the
+    /// wait and the priority lending); then it may call again for a last try.
+    ///
+    /// # Safety
+    /// As for `lock`.
+    #[inline(always)]
+    pub unsafe fn lock_until(&mut self, m: &Mutex, deadline: u32, now: u32) -> Timed<()> {
+        unsafe {
+            let owner = *m.owner.get();
+            if owner != NONE && passed(now, deadline) {
+                assert!(owner != self.current, "locking a mutex this task already holds");
+                return Timed::TimedOut;
+            }
+            if !self.lock(m) {
+                return Timed::Done(());
+            }
+            self.block_until(m.chan(), deadline);
+        }
+        Timed::Waiting
+    }
+
+    /// Whether the current task holds `m`.
+    ///
+    /// # Safety
+    /// Nothing else may touch `m` meanwhile.
+    #[inline(always)]
+    pub unsafe fn holds(&self, m: &Mutex) -> bool {
+        unsafe { *m.owner.get() == self.current }
     }
 
     /// Raises `m`'s owner to `prio`, then the owner of the mutex *that* task is waiting
@@ -378,6 +617,9 @@ impl<const N: usize> Sched<N> {
         self.wants[next] = null();
         self.waiting_on[next] = null();
         self.state[next] = State::Ready;
+        if self.timed[next] {
+            unsafe { self.cancel_timeout(next) };
+        }
         next_prio > keep
     }
 
@@ -418,6 +660,60 @@ impl<const N: usize> Sched<N> {
             };
             Some((item, self.wake_waiters(&q.senders)))
         }
+    }
+
+    /// `send` with a deadline: `Done(switch)` once `item` is in, as `send` returns it;
+    /// `TimedOut` if `q` is full and tick `deadline` has come at tick `now`; otherwise
+    /// `Waiting`, blocked until a `receive` makes room or `deadline` comes, whichever is
+    /// first. The caller switches away and then calls again with the same item.
+    ///
+    /// # Safety
+    /// As for `send`.
+    #[inline(always)]
+    pub unsafe fn send_until<T: Copy, const C: usize>(
+        &mut self,
+        q: &Queue<T, C>,
+        item: T,
+        deadline: u32,
+        now: u32,
+    ) -> Timed<bool> {
+        unsafe {
+            if q.try_send(item) {
+                return Timed::Done(self.wake_waiters(&q.receivers));
+            }
+            if passed(now, deadline) {
+                return Timed::TimedOut;
+            }
+            *q.senders.get() += 1;
+            self.block_until(q.not_full(), deadline);
+        }
+        Timed::Waiting
+    }
+
+    /// `receive` with a deadline: `Done((item, switch))`, as `receive` returns them;
+    /// `TimedOut` if `q` is empty and tick `deadline` has come at tick `now`; otherwise
+    /// `Waiting`, blocked until a `send` or `deadline`, whichever is first.
+    ///
+    /// # Safety
+    /// As for `receive`.
+    #[inline(always)]
+    pub unsafe fn receive_until<T: Copy, const C: usize>(
+        &mut self,
+        q: &Queue<T, C>,
+        deadline: u32,
+        now: u32,
+    ) -> Timed<(T, bool)> {
+        unsafe {
+            if let Some(item) = q.try_receive() {
+                return Timed::Done((item, self.wake_waiters(&q.senders)));
+            }
+            if passed(now, deadline) {
+                return Timed::TimedOut;
+            }
+            *q.receivers.get() += 1;
+            self.block_until(q.not_empty(), deadline);
+        }
+        Timed::Waiting
     }
 
     /// For interrupt handlers: puts `item` at the back of `q` without ever waiting
@@ -500,9 +796,9 @@ impl Semaphore {
         Semaphore { count: UnsafeCell::new(count), waiters: UnsafeCell::new(0) }
     }
 
-    /// Its wait channel: its own address.
+    /// Its wait channel: the address of its waiter count (see `Sched::block_until`).
     pub fn chan(&self) -> *const () {
-        self as *const Self as *const ()
+        self.waiters.get() as *const ()
     }
 
     /// Takes one if the count isn't 0.
@@ -565,9 +861,9 @@ impl Mutex {
         Mutex { owner: UnsafeCell::new(NONE), waiters: UnsafeCell::new(0) }
     }
 
-    /// Its wait channel: its own address.
+    /// Its wait channel: the address of its waiter count (see `Sched::block_until`).
     pub fn chan(&self) -> *const () {
-        self as *const Self as *const ()
+        self.waiters.get() as *const ()
     }
 
     /// The owner's task id, or `NONE`.

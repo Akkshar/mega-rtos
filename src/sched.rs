@@ -65,6 +65,11 @@
 //! stops the system with a report if that task got within GUARD bytes of the end of its
 //! stack.
 //!
+//! Every blocking call has a variant that gives up after a number of milliseconds
+//! (`take_timeout`, `lock_timeout`, `send_timeout`, `receive_timeout`), FreeRTOS's
+//! `xTicksToWait`. The task waits as usual and also goes on the sleeper list with a
+//! deadline; whichever comes first takes it off both (the `kernel` crate's `Timed`).
+//!
 //! `sleep_until`, `Semaphore::take` and `Semaphore::give` (and the mutex and queue
 //! operations) change task states and then yield *inside* `interrupt::free`. The yield saves SREG with I clear, so when the task
 //! is switched back in it is still inside its critical section, and the tick can't
@@ -87,7 +92,7 @@ use arduino_hal::prelude::*;
 use avr_device::interrupt;
 use core::arch::{asm, naked_asm};
 use core::ptr::{addr_of, null};
-use kernel::Sched;
+use kernel::{Sched, Timed};
 pub use kernel::State;
 
 /// Each task's stack. Besides the task's own use, it has to hold whatever an interrupt
@@ -615,6 +620,30 @@ impl Semaphore {
             }
         });
     }
+
+    /// `take`, giving up after `ms` milliseconds: true if it got one. See `deadline`.
+    pub fn take_timeout(&self, ms: u32) -> bool {
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            loop {
+                // SAFETY: as in `take`.
+                match k().take_until(&self.0, deadline, tick::now()) {
+                    Timed::Done(()) => return true,
+                    Timed::TimedOut => return false,
+                    // Resumes here once a `give` or the deadline has woken us; the next
+                    // pass tries again, then gives up if the deadline has come.
+                    Timed::Waiting => yield_now(),
+                }
+            }
+        })
+    }
+}
+
+/// The tick at which a wait of `ms` milliseconds from now ends. A tick is 1 ms and the
+/// current one is already under way, so the wait lasts between `ms - 1` and `ms` ms
+/// (FreeRTOS's tick-counted timeouts behave the same). 0 only tries, without waiting.
+fn deadline(ms: u32) -> u32 {
+    tick::now().wrapping_add(ms)
 }
 
 /// A lock with an owner and priority inheritance.
@@ -662,6 +691,31 @@ impl Mutex {
             }
         });
     }
+
+    /// `lock`, giving up after `ms` milliseconds: true if it got the lock. While it waits
+    /// it lends its priority as `lock` does; if it gives up, the owner (and the chain of
+    /// owners below it) gets that priority back at once. See `deadline`.
+    #[cfg_attr(not(feature = "inversion"), allow(dead_code))]
+    pub fn lock_timeout(&self, ms: u32) -> bool {
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            loop {
+                // SAFETY: as in `lock`.
+                match k().lock_until(&self.0, deadline, tick::now()) {
+                    Timed::Done(()) => return true,
+                    Timed::TimedOut => return false,
+                    Timed::Waiting => {
+                        yield_now();
+                        // Only two things wake a mutex waiter: `unlock` handing it the
+                        // lock, or the deadline. After the deadline, one last try.
+                        if k().holds(&self.0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        })
+    }
 }
 
 /// A first-in, first-out queue of up to `C` items of type `T`, copied in and out: for
@@ -704,6 +758,51 @@ impl<T: Copy, const C: usize> Queue<T, C> {
                     return item;
                 }
                 yield_now(); // empty; resumes here once a send has woken us
+            }
+        })
+    }
+
+    /// `send`, giving up after `ms` milliseconds if the queue stays full: true if the item
+    /// went in. See `deadline`.
+    // Not used by the images yet; the kernel's host tests cover it.
+    #[allow(dead_code)]
+    pub fn send_timeout(&self, item: T, ms: u32) -> bool {
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            loop {
+                // SAFETY: as in `send`.
+                match k().send_until(&self.0, item, deadline, tick::now()) {
+                    Timed::Done(switch) => {
+                        if switch {
+                            yield_now();
+                        }
+                        return true;
+                    }
+                    Timed::TimedOut => return false,
+                    Timed::Waiting => yield_now(),
+                }
+            }
+        })
+    }
+
+    /// `receive`, giving up after `ms` milliseconds if the queue stays empty. See
+    /// `deadline`.
+    #[allow(dead_code)]
+    pub fn receive_timeout(&self, ms: u32) -> Option<T> {
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            loop {
+                // SAFETY: as in `receive`.
+                match k().receive_until(&self.0, deadline, tick::now()) {
+                    Timed::Done((item, switch)) => {
+                        if switch {
+                            yield_now();
+                        }
+                        return Some(item);
+                    }
+                    Timed::TimedOut => return None,
+                    Timed::Waiting => yield_now(),
+                }
             }
         })
     }

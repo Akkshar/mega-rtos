@@ -35,8 +35,9 @@ What it reports:
 - with --inversion (firmware built with `--features inversion`): every round, high
   (ID 3) is chosen when it wakes and asks for the lock, blocks, and is chosen again
   once it holds it. The wait between the two, and which tasks ran during it, split
-  into rounds where medium (ID 2) got in (priority inversion) and rounds where it
-  didn't (low inherited high's priority)
+  into rounds where medium (ID 2) got in (priority inversion), rounds where it
+  didn't (low inherited high's priority), and the timeout rounds, where high is
+  chosen again after about 1 ms because it gave up
 """
 
 import argparse
@@ -178,12 +179,17 @@ def summary_us(values):
     }
 
 
-def lock_waits(timeline, high=3, medium=2, new_round_s=0.05):
+def lock_waits(timeline, high=3, medium=2, new_round_s=0.05, gave_up_s=0.0015):
     """From a task timeline [(time, id), ...] of the inversion build: for each round,
     the time from high being chosen to ask for the lock to high being chosen again (it
-    holds the lock), and how long each task ran in between. A choice of high counts as
-    a new request when the previous request was at least `new_round_s` earlier (rounds
-    are 100 ms apart); the next choice of high after it is the acquisition."""
+    holds the lock, or gave up), and how long each task ran in between. A choice of
+    high counts as a new request when the previous request was at least `new_round_s`
+    earlier (rounds are 100 ms apart); the next choice of high after it ends the wait.
+    The pins can't show whether high got the lock: a wait shorter than `gave_up_s`
+    counts as a timeout round (1 ms timeouts; low holds the lock 3 ms, so a wait for
+    it is at least 2 ms). A capture that starts between a request and its acquisition
+    pairs the acquisition with the next round's request; no wait lasts `new_round_s`,
+    so that pair is dropped."""
     picks = [i for i, (_, task) in enumerate(timeline) if task == high]
     pairs, last_request = [], None
     for n, i in enumerate(picks):
@@ -191,13 +197,19 @@ def lock_waits(timeline, high=3, medium=2, new_round_s=0.05):
         if (last_request is None or t - last_request >= new_round_s) and n + 1 < len(picks):
             pairs.append((i, picks[n + 1]))
             last_request = t
-    groups = {"medium ran": [], "medium kept out": []}
+    groups = {"medium ran": [], "medium kept out": [], "gave up": []}
     for req, acq in pairs:
         ran = {}
         for (t, task), (t_next, _) in zip(timeline[req:acq], timeline[req + 1:acq + 1]):
             ran[task] = ran.get(task, 0) + t_next - t
-        key = "medium ran" if ran.get(medium, 0) > 0 else "medium kept out"
-        groups[key].append((timeline[acq][0] - timeline[req][0], ran))
+        wait = timeline[acq][0] - timeline[req][0]
+        if wait >= new_round_s:
+            continue
+        if wait < gave_up_s:
+            key = "gave up"
+        else:
+            key = "medium ran" if ran.get(medium, 0) > 0 else "medium kept out"
+        groups[key].append((wait, ran))
     out = {}
     for key, rounds in groups.items():
         if rounds:

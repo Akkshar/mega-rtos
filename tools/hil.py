@@ -51,15 +51,16 @@ GATES = {
     # bench: uncontended semaphore take + give, 47 now; 106-109 while every give scanned
     # the tasks for waiters.
     "semaphore_cycles": 60,
-    # bench: uncontended mutex lock + unlock, 74 now; 154 without the waiter count's fast path.
+    # bench: uncontended mutex lock + unlock, 70 now (74 before timeouts, register allocation
+    # only); 154 without the waiter count's fast path.
     "mutex_cycles": 90,
-    # bench: uncontended queue send + receive of a 2-byte item, 91 now.
+    # bench: uncontended queue send + receive of a 2-byte item, 90 now (91 before timeouts).
     "queue_cycles": 110,
-    # demo: consumer's worst wake-up after the producer's send, 120 us now: on the ticks
+    # demo: consumer's worst wake-up after the producer's send, 124 us now: on the ticks
     # `blink` (same priority, runs first) wakes on too. 80 us on the others.
     "wake_latency_us": 150,
-    # demo: the receive interrupt that `t` raises -> the shell running, 68 us now (64 before
-    # the receive queue: one step of the 4 us stamp). The
+    # demo: the receive interrupt that `t` raises -> the shell running, 72 us now (68 before
+    # timeouts, 64 before the receive queue: one 4 us step of the stamp each). The
     # interrupt asks for the switch through INT6; without it the shell would wait for
     # the next tick that switches, milliseconds later.
     "key_latency_us": 100,
@@ -69,11 +70,16 @@ GATES = {
     # demo: tick interrupts per second, 18 now (26 in the second the shell prints `top`);
     # 1 000 before tickless idle.
     "ticks_per_s": 30,
-    # inversion: high's wait for the mutex, 2 176 us now (low's last 2 ms of work).
+    # inversion: high's wait for the mutex, 2 184 us now (low's last 2 ms of work);
+    # 2 180 before timeouts.
     "mutex_wait_us": 2300,
-    # inversion: high's wait for the semaphore must still show the inversion (22 652 us
+    # inversion: high's wait for the semaphore must still show the inversion (22 676 us
     # now, medium's 20 ms inside it). A lower bound: this one checks the scenario.
     "semaphore_wait_us_min": 15000,
+    # inversion: high asks just after a tick and gives up 1 ms later, 1 024 us
+    # (semaphore) and 1 032 us (mutex) now: the deadline tick, undoing the wait, the
+    # switch back to high.
+    "timeout_us_max": 1100,
 }
 
 # Every image prints this first (src/main.rs). Two in one capture mean the board
@@ -105,6 +111,11 @@ DIVE = re.compile(r"overflow test: (\d+) levels deep, stack (\d+) B")
 INVERSION = re.compile(
     r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
     r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
+)
+# The same line goes on with the timeout rounds (since 2026-12-08).
+TIMEOUTS = re.compile(
+    r"(\d+) ms timeouts: semaphore gave up (\d+)/(\d+) after (\d+)-(\d+) us, "
+    r"mutex gave up (\d+)/(\d+) after (\d+)-(\d+) us \(low then at prio (\d+)\)"
 )
 
 
@@ -320,18 +331,34 @@ def check_preempt(lines):
 
 
 def check_inversion(lines, gates=GATES):
-    """The inversion build alternates a semaphore and a mutex as the lock between low,
-    medium and high (src/inversion.rs). With the semaphore, medium's 20 ms run lands in
-    high's wait; with the mutex, low inherits high's priority and the wait is about 2 ms."""
+    """The inversion build takes turns between a semaphore and a mutex as the lock between
+    low, medium and high (src/inversion.rs). With the semaphore, medium's 20 ms run lands
+    in high's wait; with the mutex, low inherits high's priority and the wait is about
+    2 ms. Then both again with a 1 ms timeout: high must give up every time, after about
+    1 ms, and low must be back at priority 1 once high stops waiting for its mutex."""
     max_mutex_wait_us, min_semaphore_wait_us = gates["mutex_wait_us"], gates["semaphore_wait_us_min"]
+    max_timeout_us = gates["timeout_us_max"]
     rows = [m for m in map(INVERSION.search, lines) if m]
+    timeouts = [m for m in map(TIMEOUTS.search, lines) if m]
+    gave_up = lambda g, n: [sum(int(m[g]) for m in timeouts), sum(int(m[n]) for m in timeouts)]
+    after = lambda lo, hi: [min((int(m[lo]) for m in timeouts), default=None), max((int(m[hi]) for m in timeouts), default=None)]
     metrics = {
         "lines": len(rows),
         "semaphore_wait_us": [min((int(m[1]) for m in rows), default=None), max((int(m[2]) for m in rows), default=None)],
         "mutex_wait_us": [min((int(m[4]) for m in rows), default=None), max((int(m[5]) for m in rows), default=None)],
         "low_prio_semaphore": sorted({int(m[3]) for m in rows}),
         "low_prio_mutex": sorted({int(m[6]) for m in rows}),
+        "timeout_ms": sorted({int(m[1]) for m in timeouts}),
+        "semaphore_gave_up": gave_up(2, 3),
+        "semaphore_gave_up_after_us": after(4, 5),
+        "mutex_gave_up": gave_up(6, 7),
+        "mutex_gave_up_after_us": after(8, 9),
+        "low_prio_after_timeout": sorted({int(m[10]) for m in timeouts}),
     }
+    every = lambda pair: pair[1] > 0 and pair[0] == pair[1]
+    ms = metrics["timeout_ms"][0] if len(metrics["timeout_ms"]) == 1 else None
+    soonest = min(metrics["semaphore_gave_up_after_us"][0] or 0, metrics["mutex_gave_up_after_us"][0] or 0)
+    latest = max(metrics["semaphore_gave_up_after_us"][1] or 0, metrics["mutex_gave_up_after_us"][1] or 0)
     checks = {
         **booted(lines, "inversion"),
         "at least 2 inversion lines": len(rows) >= 2,
@@ -343,6 +370,17 @@ def check_inversion(lines, gates=GATES):
         and metrics["mutex_wait_us"][1] <= max_mutex_wait_us,
         "low runs at 3 under the mutex, at 1 under the semaphore": metrics["low_prio_mutex"] == [3]
         and metrics["low_prio_semaphore"] == [1],
+        "timeouts: every line has them": bool(rows) and len(timeouts) == len(rows),
+        "timeouts: high gave up in every timeout round": every(metrics["semaphore_gave_up"])
+        and every(metrics["mutex_gave_up"]),
+        # high asks just after a tick, so the deadline tick is almost a whole ms away:
+        # giving up much sooner means it gave up before its deadline.
+        "timeouts: not before the deadline": ms is not None and soonest >= ms * 1000 - 100,
+        f"timeouts: high gives up <= {max_timeout_us} us after asking": ms is not None
+        and latest <= max_timeout_us,
+        # low ran at 3 for high; with nobody waiting any more it must be back at 1, or it
+        # would keep medium out for a lock nobody wants.
+        "timeouts: low back at 1 once high gave up on the mutex": metrics["low_prio_after_timeout"] == [1],
     }
     return metrics, checks
 

@@ -50,8 +50,10 @@ stack overflow: task 1 wrote into the last 4 bytes of its 320 B stack; halted
 
 INVERSION_LOG = """\
 mega-rtos inversion: 4 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-inversion: semaphore wait 22652-22652 us (low at prio 1), mutex wait 2176-2176 us (low at prio 3), 5 rounds each
-inversion: semaphore wait 22648-22656 us (low at prio 1), mutex wait 2172-2180 us (low at prio 3), 5 rounds each
+inversion: semaphore wait 22676-22676 us (low at prio 1), mutex wait 2184-2184 us (low at prio 3), 3 rounds each; \
+1 ms timeouts: semaphore gave up 3/3 after 1024-1024 us, mutex gave up 3/3 after 1032-1032 us (low then at prio 1)
+inversion: semaphore wait 22672-22680 us (low at prio 1), mutex wait 2180-2188 us (low at prio 3), 3 rounds each; \
+1 ms timeouts: semaphore gave up 3/3 after 1020-1028 us, mutex gave up 3/3 after 1028-1036 us (low then at prio 1)
 """
 
 
@@ -108,10 +110,11 @@ def synthetic_preempt_vcd(path: Path):
 
 def synthetic_inversion_vcd(path: Path):
     """The inversion build's task IDs on D2-D4, 100 ms rounds. Every round low (1) runs
-    from t0, high (3) shows for 10 us at t0 + 1 ms (asks, blocks), and then:
-    even rounds (semaphore): low until t0 + 2 ms, medium (2) for 20 ms, low 1 ms more,
-    high from t0 + 23 ms; odd rounds (mutex): low until t0 + 3 ms, high from then, and
-    medium for 20 ms after high. Idle (0) in between."""
+    from t0, high (3) shows for 10 us at t0 + 1 ms (asks, blocks), and then, by round
+    % 4: 0 (semaphore): low until t0 + 2 ms, medium (2) for 20 ms, low 1 ms more,
+    high from t0 + 23 ms; 1 (mutex): low until t0 + 3 ms, high from then, and medium
+    for 20 ms after high; 2 and 3 (1 ms timeouts): low until t0 + 2 ms, high gives up
+    and runs 50 us, medium for 20 ms, low 1 ms more. Idle (0) in between."""
     lines = ["$timescale 1 us $end", "$scope module logic $end"]
     lines += [f"$var wire 1 {sym} {name} $end" for name, sym in zip(["D2", "D3", "D4"], "#$%")]
     lines += ["$upscope $end", "$enddefinitions $end", "#0 0# 0$ 0%"]
@@ -119,20 +122,25 @@ def synthetic_inversion_vcd(path: Path):
     def task(t, n):
         lines.append(f"#{t} {n & 1}# {n >> 1 & 1}$ {n >> 2 & 1}%")
 
-    for r in range(10):
+    for r in range(12):
         t0 = 1000 + r * 100_000
         task(t0, 1)
         task(t0 + 1000, 3)
         task(t0 + 1010, 1)
-        if r % 2 == 0:
+        if r % 4 == 0:
             task(t0 + 2000, 2)
             task(t0 + 22_000, 1)
             task(t0 + 23_000, 3)
             task(t0 + 23_200, 0)
-        else:
+        elif r % 4 == 1:
             task(t0 + 3000, 3)
             task(t0 + 3200, 2)
             task(t0 + 23_200, 0)
+        else:
+            task(t0 + 2000, 3)
+            task(t0 + 2050, 2)
+            task(t0 + 22_050, 1)
+            task(t0 + 23_050, 0)
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
@@ -308,17 +316,39 @@ class TestHilParsers(unittest.TestCase):
 
     def test_inversion(self):
         metrics, checks = hil.check_inversion(INVERSION_LOG.splitlines())
-        self.assertEqual(metrics["semaphore_wait_us"], [22648, 22656])
-        self.assertEqual(metrics["mutex_wait_us"], [2172, 2180])
+        self.assertEqual(metrics["semaphore_wait_us"], [22672, 22680])
+        self.assertEqual(metrics["mutex_wait_us"], [2180, 2188])
+        self.assertEqual(metrics["semaphore_gave_up"], [6, 6])
+        self.assertEqual(metrics["mutex_gave_up_after_us"], [1028, 1036])
+        self.assertEqual(metrics["low_prio_after_timeout"], [1])
         self.assertTrue(all(checks.values()), checks)
 
     def test_inversion_fails_without_inheritance(self):
         # A mutex that didn't lend its priority would wait as long as the semaphore.
-        log = INVERSION_LOG.replace("mutex wait 2172-2180 us (low at prio 3)", "mutex wait 22650-22650 us (low at prio 1)")
+        log = INVERSION_LOG.replace("mutex wait 2180-2188 us (low at prio 3)", "mutex wait 22650-22650 us (low at prio 1)")
         _, checks = hil.check_inversion(log.splitlines())
         self.assertFalse(checks["mutex: high waits <= 2300 us"])
         self.assertFalse(checks["low runs at 3 under the mutex, at 1 under the semaphore"])
         self.assertTrue(checks["semaphore: high waits >= 15000 us (inversion)"])
+
+    def test_inversion_timeouts(self):
+        lines = INVERSION_LOG.splitlines()
+        # A timeout that left low with high's priority: only that check fails.
+        _, checks = hil.check_inversion([l.replace("(low then at prio 1)", "(low then at prio 3)") for l in lines])
+        self.assertEqual([k for k, ok in checks.items() if not ok], ["timeouts: low back at 1 once high gave up on the mutex"])
+        # A wait that never timed out: high got the lock in the end, after low's 3 ms.
+        log = INVERSION_LOG.replace("mutex gave up 3/3 after 1028-1036", "mutex gave up 2/3 after 1028-2188")
+        _, checks = hil.check_inversion(log.splitlines())
+        self.assertFalse(checks["timeouts: high gave up in every timeout round"])
+        self.assertFalse(checks["timeouts: high gives up <= 1100 us after asking"])
+        # A timeout that fired on the tick high asked on instead of the next one.
+        log = INVERSION_LOG.replace("semaphore gave up 3/3 after 1020-1028", "semaphore gave up 3/3 after 36-1028")
+        _, checks = hil.check_inversion(log.splitlines())
+        self.assertFalse(checks["timeouts: not before the deadline"])
+        # A firmware without the timeout rounds (the line ends after "rounds each").
+        _, checks = hil.check_inversion([l.split("; 1 ms")[0] for l in lines])
+        self.assertFalse(checks["timeouts: every line has them"])
+        self.assertFalse(checks["timeouts: high gave up in every timeout round"])
 
     def test_preempt(self):
         _, checks = hil.check_preempt(["mega-rtos bench-preempt: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)"])
@@ -372,13 +402,25 @@ class TestVcdAnalysis(unittest.TestCase):
             synthetic_inversion_vcd(path)
             r = la.analyze(path, inversion=True)
         w = r["lock_waits"]
-        self.assertEqual(w["medium ran"]["rounds"], 5)
+        self.assertEqual(w["medium ran"]["rounds"], 3)
         self.assertAlmostEqual(w["medium ran"]["wait_us"]["median"], 22_000.0, places=3)
         self.assertAlmostEqual(w["medium ran"]["ran_us_median"]["2"], 20_000.0, places=3)
-        # The last round's acquisition is the last pick of high, so all 5 mutex rounds pair up.
-        self.assertEqual(w["medium kept out"]["rounds"], 5)
+        self.assertEqual(w["medium kept out"]["rounds"], 3)
         self.assertAlmostEqual(w["medium kept out"]["wait_us"]["median"], 2000.0, places=3)
         self.assertNotIn("2", w["medium kept out"]["ran_us_median"])
+        # The last round's give-up is the last pick of high, so all 6 timeout rounds pair up.
+        self.assertEqual(w["gave up"]["rounds"], 6)
+        self.assertAlmostEqual(w["gave up"]["wait_us"]["median"], 1000.0, places=3)
+        self.assertNotIn("2", w["gave up"]["ran_us_median"])
+
+    def test_inversion_capture_starting_mid_wait(self):
+        # Starting after round 0's request: its acquisition at 24 ms, then the next
+        # round's request at 101 ms, must not count as a 77 ms wait.
+        timeline = [(0.0, 1), (0.024, 3), (0.0242, 0), (0.101, 3), (0.10101, 1), (0.103, 3)]
+        w = la.lock_waits(timeline)
+        self.assertEqual(list(w), ["medium kept out"])
+        self.assertEqual(w["medium kept out"]["rounds"], 1)
+        self.assertAlmostEqual(w["medium kept out"]["wait_us"]["median"], 2000.0, places=3)
 
 
 class TestGuard(unittest.TestCase):
