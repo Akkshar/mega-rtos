@@ -1,5 +1,9 @@
 [build]
 target = "avr-none"
+
+# Under the AVR target, not [build], so that host-side `cargo test` of the kernel crate
+# (see README) doesn't get them.
+[target.avr-none]
 rustflags = ["-C", "target-cpu=atmega2560"]
 rustdocflags = ["-C", "target-cpu=atmega2560"]
 

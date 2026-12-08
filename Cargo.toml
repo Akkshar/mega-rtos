@@ -27,6 +27,8 @@ nb = "1.1.0"
 embedded-hal = "1.0"
 # For #[avr_device::interrupt]; the device feature comes from arduino-hal.
 avr-device = "0.8.1"
+# The scheduling decisions, unit-tested on the PC (kernel/src/tests.rs).
+kernel = { package = "mega-rtos-kernel", path = "kernel" }
 
 [dependencies.arduino-hal]
 git = "https://github.com/rahix/avr-hal"

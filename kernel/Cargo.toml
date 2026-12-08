@@ -1,0 +1,12 @@
+[package]
+name = "mega-rtos-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "mega-rtos's scheduling decisions as plain code over plain data, unit-tested on the host"
+
+[lib]
+name = "kernel"
+# Nothing here needs the AVR: `cargo test` runs on the PC (see the README for the
+# command, which has to override the firmware's build-std setting).
+doctest = false

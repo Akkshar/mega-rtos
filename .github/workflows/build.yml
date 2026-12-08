@@ -1,4 +1,5 @@
-# Runs on GitHub's machines: builds every firmware image and runs the offline tool tests.
+# Runs on GitHub's machines: builds every firmware image and runs the offline tool tests
+# and the kernel crate's unit tests.
 name: build
 
 on:
@@ -37,6 +38,11 @@ jobs:
 
       - name: Tool tests
         run: python3 -m unittest discover -s tools -p "test_*.py" -v
+
+      # The scheduler's decisions on the runner's own CPU. -Zbuild-std=std overrides the
+      # repo's AVR setting (core only), so std is built from source: about a minute.
+      - name: Kernel unit tests
+        run: cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -Zbuild-std=std
 
       - uses: actions/upload-artifact@v4
         with:

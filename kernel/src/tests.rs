@@ -1,0 +1,323 @@
+//! Host-side tests of the scheduling decisions. Each sets up a `Sched` the way the
+//! firmware would (tasks added, some asleep or blocked), runs one decision and checks
+//! the state it leaves.
+
+use super::*;
+
+/// Six tasks: idle (0) and then the given priorities for tasks 1..=5.
+fn sched(prios: [u8; 5]) -> Sched<6> {
+    let mut s = Sched::new();
+    s.add(IDLE, 0);
+    for (i, p) in prios.into_iter().enumerate() {
+        s.add(i + 1, p);
+    }
+    s
+}
+
+fn run(s: &mut Sched<6>, id: usize) {
+    s.current = id;
+}
+
+// --- pick ---------------------------------------------------------------------------
+
+#[test]
+fn pick_takes_the_highest_ready_priority() {
+    let mut s = sched([1, 3, 2, 3, 1]);
+    run(&mut s, 1);
+    assert_eq!(s.pick(), 2, "first of the priority-3 tasks after the current one");
+    s.state[2] = State::Sleeping;
+    s.state[4] = State::Blocked;
+    assert_eq!(s.pick(), 3, "the 3s are away, so the 2");
+}
+
+#[test]
+fn pick_falls_back_to_idle() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    run(&mut s, 3);
+    for t in 1..6 {
+        s.state[t] = State::Blocked;
+    }
+    assert_eq!(s.pick(), IDLE);
+}
+
+#[test]
+fn equal_priorities_take_turns_and_the_current_task_comes_last() {
+    let mut s = sched([2, 2, 2, 1, 1]);
+    let mut order = vec![];
+    run(&mut s, 1);
+    for _ in 0..4 {
+        let next = s.pick();
+        order.push(next);
+        run(&mut s, next);
+    }
+    assert_eq!(order, [2, 3, 1, 2]);
+    // Alone at the top priority, the current task is picked again.
+    s.state[1] = State::Sleeping;
+    s.state[3] = State::Sleeping;
+    run(&mut s, 2);
+    assert_eq!(s.pick(), 2);
+}
+
+#[test]
+fn the_boot_context_starts_the_scan_at_task_0() {
+    let s = sched([2, 2, 1, 1, 1]);
+    assert_eq!(s.current, 6, "Sched::new starts in the boot context");
+    assert_eq!(s.pick(), 1);
+}
+
+#[test]
+#[should_panic(expected = "idle, and only idle")]
+fn only_idle_may_have_priority_0() {
+    let mut s: Sched<6> = Sched::new();
+    s.add(3, 0);
+}
+
+// --- sleepers ------------------------------------------------------------------------
+
+/// The sleeper list from head to tail.
+fn sleepers(s: &Sched<6>) -> Vec<usize> {
+    let mut out = vec![];
+    let mut t = s.sleepers;
+    while t != NONE {
+        out.push(t);
+        t = s.next_sleeper[t];
+    }
+    out
+}
+
+fn sleep(s: &mut Sched<6>, id: usize, deadline: u32) {
+    run(s, id);
+    unsafe { s.sleep(deadline) };
+}
+
+#[test]
+fn sleepers_stay_sorted_by_deadline_and_equal_deadlines_queue_in_order() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    sleep(&mut s, 1, 50);
+    sleep(&mut s, 2, 20);
+    sleep(&mut s, 3, 50);
+    sleep(&mut s, 4, 35);
+    sleep(&mut s, 5, 20);
+    assert_eq!(sleepers(&s), [2, 5, 4, 1, 3]);
+    assert_eq!(s.next_wake, 20);
+    for t in 1..6 {
+        assert_eq!(s.state[t], State::Sleeping);
+    }
+}
+
+#[test]
+fn only_a_new_head_moves_next_wake() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    sleep(&mut s, 1, 30);
+    assert_eq!(s.next_wake, 30);
+    sleep(&mut s, 2, 40);
+    assert_eq!(s.next_wake, 30, "behind the head: the tick's target is unchanged");
+    sleep(&mut s, 3, 10);
+    assert_eq!(s.next_wake, 10);
+}
+
+#[test]
+fn wake_due_pops_only_the_due_head_and_reports_an_outranking_task() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    sleep(&mut s, 1, 10);
+    sleep(&mut s, 2, 10);
+    sleep(&mut s, 3, 25);
+    // Tick 9: nobody yet.
+    assert!(!unsafe { s.wake_due(9, 1) });
+    assert_eq!(sleepers(&s), [1, 2, 3]);
+    // Tick 10: tasks 1 and 2. Task 2 (priority 3) outranks a running priority-1 task.
+    assert!(unsafe { s.wake_due(10, 1) });
+    assert_eq!((s.state[1], s.state[2], s.state[3]), (State::Ready, State::Ready, State::Sleeping));
+    assert_eq!(sleepers(&s), [3]);
+    assert_eq!(s.next_wake, 25);
+    // Tick 30 (late): task 3, which doesn't outrank priority 1. The list is empty and
+    // the tick's target goes FAR ahead.
+    assert!(!unsafe { s.wake_due(30, 1) });
+    assert_eq!(s.state[3], State::Ready);
+    assert_eq!(s.sleepers, NONE);
+    assert_eq!(s.next_wake, 30u32.wrapping_add(FAR));
+}
+
+#[test]
+fn deadlines_compare_correctly_across_the_u32_wrap() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let near_end = u32::MAX - 5;
+    sleep(&mut s, 1, near_end.wrapping_add(10)); // 4, after the wrap
+    sleep(&mut s, 2, near_end + 2);
+    assert_eq!(sleepers(&s), [2, 1], "the pre-wrap deadline comes first");
+    assert!(!unsafe { s.wake_due(near_end + 1, 1) });
+    unsafe { s.wake_due(near_end + 3, 1) };
+    assert_eq!(sleepers(&s), [1]);
+    unsafe { s.wake_due(3, 1) }; // wrapped, one tick early
+    assert_eq!(sleepers(&s), [1]);
+    unsafe { s.wake_due(4, 1) };
+    assert_eq!(s.sleepers, NONE);
+}
+
+// --- wait channels and semaphores ----------------------------------------------------
+
+#[test]
+fn wake_readies_only_the_tasks_on_that_channel() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let (a, b) = (Semaphore::new(0), Semaphore::new(0));
+    for (t, chan) in [(1, a.chan()), (2, a.chan()), (3, b.chan())] {
+        run(&mut s, t);
+        unsafe { s.block(chan) };
+    }
+    assert!(!s.wake(a.chan(), 2), "priorities 1 and 2 don't outrank 2");
+    assert_eq!((s.state[1], s.state[2], s.state[3]), (State::Ready, State::Ready, State::Blocked));
+    assert!(s.waiting_on[1].is_null() && s.waiting_on[2].is_null());
+    assert!(s.wake(b.chan(), 2), "priority 3 does");
+    assert!(!s.wake(b.chan(), 0), "nobody left on b");
+}
+
+#[test]
+fn semaphore_counts_and_stops_at_255() {
+    let sem = Semaphore::new(1);
+    unsafe {
+        assert!(sem.try_take());
+        assert!(!sem.try_take());
+        assert_eq!(sem.count(), 0);
+        for _ in 0..300 {
+            sem.add();
+        }
+        assert_eq!(sem.count(), 255);
+    }
+}
+
+// --- mutexes -------------------------------------------------------------------------
+
+/// The current task tries to lock `m`; if it has to wait, it blocks on `m` the way the
+/// firmware does. True if it got the lock at once.
+fn lock(s: &mut Sched<6>, id: usize, m: &Mutex) -> bool {
+    run(s, id);
+    let wait = unsafe { s.lock(m) };
+    if wait {
+        unsafe { s.block(m.chan()) };
+    }
+    !wait
+}
+
+fn unlock(s: &mut Sched<6>, id: usize, m: &Mutex) -> bool {
+    run(s, id);
+    unsafe { s.unlock(m) }
+}
+
+#[test]
+fn an_uncontended_lock_and_unlock_touch_only_the_mutex() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let m = Mutex::new();
+    assert!(lock(&mut s, 2, &m));
+    assert_eq!(unsafe { m.owner() }, 2);
+    assert!(!unlock(&mut s, 2, &m));
+    assert_eq!(unsafe { m.owner() }, NONE);
+    assert_eq!(s.prio, [0, 1, 2, 3, 1, 1]);
+}
+
+#[test]
+fn a_waiter_lends_its_priority_and_the_lock_goes_straight_to_it() {
+    let mut s = sched([1, 2, 3, 1, 1]); // low = 1, medium = 2, high = 3
+    let m = Mutex::new();
+    assert!(lock(&mut s, 1, &m));
+    assert!(!lock(&mut s, 3, &m), "high has to wait");
+    assert_eq!(s.prio[1], 3, "low runs at high's priority, so medium can't preempt it");
+    assert_eq!(s.state[3], State::Blocked);
+    assert_eq!(unsafe { m.waiters() }, 1);
+    // low unlocks: high owns it now and is Ready, low is back to 1, and high outranks it.
+    assert!(unlock(&mut s, 1, &m));
+    assert_eq!(unsafe { m.owner() }, 3);
+    assert_eq!((s.state[3], s.prio[1]), (State::Ready, 1));
+    assert!(s.wants[3].is_null() && s.waiting_on[3].is_null());
+    assert_eq!(unsafe { m.waiters() }, 0);
+}
+
+#[test]
+fn unlock_hands_over_to_the_highest_waiter_and_the_lowest_id_among_equals() {
+    let mut s = sched([1, 2, 3, 3, 1]);
+    let m = Mutex::new();
+    assert!(lock(&mut s, 1, &m));
+    for t in [2, 4, 3] {
+        assert!(!lock(&mut s, t, &m));
+    }
+    assert!(unlock(&mut s, 1, &m));
+    assert_eq!(unsafe { m.owner() }, 3, "3 and 4 tie at priority 3; 3 has the lower id");
+    assert_eq!(unsafe { m.waiters() }, 2);
+    assert!(!unlock(&mut s, 3, &m), "4 (priority 3) doesn't outrank 3's own 3");
+    assert_eq!(unsafe { m.owner() }, 4);
+    assert!(!unlock(&mut s, 4, &m), "2 (priority 2) is below 4");
+    assert_eq!(unsafe { m.owner() }, 2);
+}
+
+#[test]
+fn the_boost_follows_a_chain_of_owners() {
+    // 1 holds b; 2 holds a and waits for b; 4 (priority 5) waits for a.
+    let mut s = sched([1, 2, 1, 5, 1]);
+    let (a, b) = (Mutex::new(), Mutex::new());
+    assert!(lock(&mut s, 1, &b));
+    assert!(lock(&mut s, 2, &a));
+    assert!(!lock(&mut s, 2, &b));
+    assert_eq!(s.prio[1], 2);
+    assert!(!lock(&mut s, 4, &a));
+    assert_eq!((s.prio[2], s.prio[1]), (5, 5), "both owners on the way run at 5");
+}
+
+#[test]
+fn the_chain_walk_stops_at_an_owner_already_high_enough() {
+    let mut s = sched([1, 4, 1, 3, 1]);
+    let (a, b) = (Mutex::new(), Mutex::new());
+    assert!(lock(&mut s, 1, &b));
+    assert!(lock(&mut s, 2, &a));
+    assert!(!lock(&mut s, 2, &b)); // 1 goes to 4
+    s.prio[1] = 1; // pretend: if the walk went past 2 (already at 4), we'd see 1 raised
+    assert!(!lock(&mut s, 4, &a)); // priority 3 asks: 2 is at 4 already
+    assert_eq!((s.prio[2], s.prio[1]), (4, 1));
+}
+
+#[test]
+fn unlocking_keeps_the_boost_owed_to_waiters_on_other_mutexes() {
+    // 1 holds a and b. 3 (priority 3) waits for a, 4 (priority 4) waits for b.
+    let mut s = sched([1, 2, 3, 4, 1]);
+    let (a, b) = (Mutex::new(), Mutex::new());
+    assert!(lock(&mut s, 1, &a));
+    assert!(lock(&mut s, 1, &b));
+    assert!(!lock(&mut s, 3, &a));
+    assert!(!lock(&mut s, 4, &b));
+    assert_eq!(s.prio[1], 4);
+    // Releasing a hands it to 3; 1 still owes 4 for b, so it stays at 4, above 3.
+    assert!(!unlock(&mut s, 1, &a));
+    assert_eq!((unsafe { a.owner() }, s.prio[1]), (3, 4));
+    // Releasing b too: back to its own 1, and 4 outranks it.
+    assert!(unlock(&mut s, 1, &b));
+    assert_eq!((unsafe { b.owner() }, s.prio[1]), (4, 1));
+}
+
+#[test]
+fn the_chain_walk_ends_around_a_deadlock_cycle() {
+    // 1 holds a and waits for b; 2 holds b and waits for a. Both stay blocked (that's
+    // the deadlock), but the lending terminates and raises each task at most once.
+    let mut s = sched([2, 3, 1, 1, 1]);
+    let (a, b) = (Mutex::new(), Mutex::new());
+    assert!(lock(&mut s, 1, &a));
+    assert!(lock(&mut s, 2, &b));
+    assert!(!lock(&mut s, 1, &b));
+    assert!(!lock(&mut s, 2, &a));
+    assert_eq!((s.prio[1], s.prio[2]), (3, 3));
+}
+
+#[test]
+#[should_panic(expected = "already holds")]
+fn relocking_a_held_mutex_is_caught() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let m = Mutex::new();
+    lock(&mut s, 1, &m);
+    lock(&mut s, 1, &m);
+}
+
+#[test]
+#[should_panic(expected = "doesn't hold")]
+fn unlocking_someone_elses_mutex_is_caught() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let m = Mutex::new();
+    lock(&mut s, 1, &m);
+    unlock(&mut s, 2, &m);
+}

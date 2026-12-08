@@ -11,6 +11,12 @@
 //! task waits for a `Mutex` it holds: then it runs at the waiter's priority (priority
 //! inheritance, see `Mutex`).
 //!
+//! The decisions (who runs next, the sleeper list, wait channels, semaphore counts,
+//! mutex ownership and inheritance) live in the `kernel` crate (`kernel/`), which builds
+//! for the PC too and is unit-tested there. This module keeps one `kernel::Sched` in a
+//! static and does the mechanism around it: critical sections, stacks, registers, the
+//! tick, switching.
+//!
 //! A switch pushes the outgoing task's entire CPU state onto its own stack, stores the
 //! stack pointer, loads the next task's stack pointer and pops *its* state back. Since
 //! the program counter is on the stack too (as a return address), `ret` lands wherever
@@ -59,8 +65,9 @@ use crate::{probe, tick};
 use arduino_hal::pac::CPU;
 use avr_device::interrupt;
 use core::arch::{asm, naked_asm};
-use core::cell::UnsafeCell;
 use core::ptr::{addr_of, null};
+use kernel::Sched;
+pub use kernel::State;
 
 /// Each task's stack. Besides the task's own use, it has to hold whatever an interrupt
 /// pushes on top: the tick's full frame (~60 B with `next_task`), or a UART handler's
@@ -78,19 +85,12 @@ pub const TASKS: usize = if cfg!(feature = "bench") {
     6
 };
 /// Task 0 must be `idle`, spawned at priority 0.
-pub const IDLE: usize = 0;
+pub const IDLE: usize = kernel::IDLE;
 /// Ticks a task may run before an equal-priority task gets a turn.
 pub const SLICE: u8 = 5;
 const MAIN: usize = TASKS; // the boot context; parked forever once `start` runs
 const FRAME: usize = 38;
 const PAINT: u8 = 0xA5;
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum State {
-    Ready,
-    Sleeping,
-    Blocked,
-}
 
 static mut STACKS: [Stack; TASKS] = [[0; STACK_SIZE]; TASKS];
 
@@ -98,33 +98,21 @@ static mut STACKS: [Stack; TASKS] = [[0; STACK_SIZE]; TASKS];
 // (the tick ISR, the yield path, and the critical sections below).
 static mut SAVED_SP: [u16; TASKS + 1] = [0; TASKS + 1];
 static mut BASE: [*const u8; TASKS] = [null(); TASKS];
-/// The priority each task runs at: its own (BASE_PRIO), or higher while it holds a
-/// `Mutex` a higher-priority task is waiting for.
-static mut PRIO: [u8; TASKS] = [0; TASKS];
-static mut BASE_PRIO: [u8; TASKS] = [0; TASKS];
-/// The mutex each task is blocked on, or null. `Mutex::lock` follows these from owner to
-/// owner to pass a priority boost down a chain of locks.
-static mut WANTS: [*const Mutex; TASKS] = [null(); TASKS];
-static mut STATE: [State; TASKS] = [State::Ready; TASKS];
-static mut WAKE_AT: [u32; TASKS] = [0; TASKS];
-/// What each Blocked task waits for: any address works as a wait channel (a semaphore,
-/// a UART buffer), as with Unix's sleep/wakeup.
-static mut WAITING_ON: [*const (); TASKS] = [null(); TASKS];
-static mut CURRENT: usize = MAIN;
 static mut SLICE_LEFT: u8 = SLICE;
 static mut SWITCHES: u32 = 0;
-/// The sleeping tasks as a linked list sorted by deadline, soonest first (FreeRTOS keeps
-/// its delayed tasks the same way): SLEEPERS is the first, NEXT_SLEEPER[t] the one
-/// after t, NONE ends the list. `sleep_until` inserts in order, in the task's own time,
-/// so the tick only ever looks at the head.
-static mut SLEEPERS: usize = NONE;
-static mut NEXT_SLEEPER: [usize; TASKS] = [NONE; TASKS];
-const NONE: usize = usize::MAX;
-/// The head's deadline, or `FAR` ticks ahead when nobody sleeps. The tick compares the
-/// time with this one value and does nothing else unless it has come.
-static mut NEXT_WAKE: u32 = FAR;
-/// About 24.8 days of ticks: the furthest ahead a wrapping `u32` comparison can see.
-const FAR: u32 = i32::MAX as u32;
+/// Who is running, priorities, states, sleepers, waits: everything the scheduling
+/// decisions need.
+static mut K: Sched<TASKS> = Sched::new();
+
+/// The scheduler state. Only with interrupts off (the tick ISR, the yield path, the
+/// critical sections below), and one call's worth at a time: don't hold the reference
+/// across `yield_now` or another `k()`.
+#[inline(always)]
+fn k() -> &'static mut Sched<TASKS> {
+    // SAFETY: interrupts are off wherever this is called, so nothing else touches K, and
+    // callers keep each reference short (see above).
+    unsafe { &mut *(&raw mut K) }
+}
 
 /// Pushes r0, SREG (then clears I), r1–r31, RAMPZ and EIND, sets r1 = 0 as compiled
 /// code expects, and leaves the stack pointer in r25:r24 as the first argument.
@@ -170,7 +158,7 @@ macro_rules! restore_context {
 ///
 /// SAFETY: must run before interrupts are enabled, once per id.
 pub unsafe fn spawn(id: usize, prio: u8, entry: extern "C" fn() -> !) {
-    assert!((id == IDLE) == (prio == 0), "idle, and only idle, has priority 0");
+    k().add(id, prio); // checks that only idle has priority 0
     unsafe {
         let base = (&raw mut STACKS[id]) as *mut u8;
         // Painting the stack lets `stack_used` find the high-water mark later.
@@ -192,9 +180,6 @@ pub unsafe fn spawn(id: usize, prio: u8, entry: extern "C" fn() -> !) {
         // SP points at the next free byte, one below the last byte pushed.
         SAVED_SP[id] = top.sub(FRAME) as u16;
         BASE[id] = base;
-        PRIO[id] = prio;
-        BASE_PRIO[id] = prio;
-        STATE[id] = State::Ready;
     }
 }
 
@@ -242,16 +227,16 @@ extern "C" fn on_tick(sp: u16) -> u16 {
     tick::advance();
     probe::toggle_tick();
     unsafe {
-        if CURRENT == MAIN {
+        let k = k();
+        if k.current == MAIN {
             return sp; // `start` hasn't switched to the first task yet
         }
 
         // Most ticks wake nobody: one comparison instead of scanning every task.
         let mut switch = false;
-        if tick::reached(NEXT_WAKE) {
-            // SAFETY: CURRENT isn't MAIN (checked above), so it is a task id from `pick`.
-            core::hint::assert_unchecked(CURRENT < TASKS);
-            switch = wake_sleepers(PRIO[CURRENT]);
+        if tick::reached(k.next_wake) {
+            // SAFETY: current isn't MAIN (checked above), so it is a task id from `pick`.
+            switch = wake_sleepers(k.current_prio());
         }
         SLICE_LEFT = SLICE_LEFT.saturating_sub(1);
         // At the end of a slice, `next_task` hands over to an equal-priority task if
@@ -263,37 +248,16 @@ extern "C" fn on_tick(sp: u16) -> u16 {
     sp // same task carries on: restore exactly what we saved
 }
 
-/// Pops every task whose deadline has come off the front of SLEEPERS and makes it
-/// Ready, then points NEXT_WAKE at the new head. True if a woken task outranks
-/// `prio`, the running task's.
+/// Makes every task whose deadline has come Ready (`Sched::wake_due`). True if a woken
+/// task outranks `prio`, the running task's.
 ///
 /// Out of line so that the ticks that wake nobody (most of them) don't pay for the
 /// registers this needs: inlined, the old scan over every task made each tick save
 /// and restore up to 16 of them (M6).
 #[inline(never)]
 unsafe fn wake_sleepers(prio: u8) -> bool {
-    unsafe {
-        let now = tick::now();
-        let mut outranked = false;
-        while SLEEPERS != NONE {
-            let t = SLEEPERS;
-            // SAFETY: only task ids are ever linked into the list.
-            core::hint::assert_unchecked(t < TASKS);
-            if (now.wrapping_sub(WAKE_AT[t]) as i32) < 0 {
-                break; // sorted: everyone after this one is due later still
-            }
-            SLEEPERS = NEXT_SLEEPER[t];
-            STATE[t] = State::Ready;
-            outranked |= PRIO[t] > prio;
-        }
-        NEXT_WAKE = if SLEEPERS == NONE {
-            now.wrapping_add(FAR)
-        } else {
-            core::hint::assert_unchecked(SLEEPERS < TASKS);
-            WAKE_AT[SLEEPERS]
-        };
-        outranked
-    }
+    // SAFETY: the sleeper list links only task ids (`Sched` keeps that).
+    unsafe { k().wake_due(tick::now(), prio) }
 }
 
 /// Stores the outgoing SP, picks the next task and returns its SP. Called with
@@ -302,28 +266,28 @@ extern "C" fn next_task(sp: u16) -> u16 {
     #[cfg(feature = "bench-detail")]
     let t0 = detail::now();
     unsafe {
-        // SAFETY: CURRENT only ever holds MAIN or a task id from `pick`, and `pick`
+        // SAFETY: `current` only ever holds MAIN or a task id from `pick`, and `pick`
         // returns IDLE or an index from a `..TASKS` range. The compiler can't see
         // either across calls and statics, so these hints remove two bounds checks.
-        core::hint::assert_unchecked(CURRENT <= MAIN);
-        SAVED_SP[CURRENT] = sp;
+        let k = k();
+        core::hint::assert_unchecked(k.current <= MAIN);
+        SAVED_SP[k.current] = sp;
         #[cfg(not(feature = "bench"))]
-        run_clock::charge();
+        run_clock::charge(k.current);
         #[cfg(feature = "bench-detail")]
         let p0 = detail::now();
-        let next = pick();
+        let next = k.pick();
         core::hint::assert_unchecked(next < TASKS);
         #[cfg(feature = "bench-detail")]
         detail::record(&raw mut detail::PICK, p0);
-        if next != CURRENT {
+        if next != k.current {
             SWITCHES = SWITCHES.wrapping_add(1);
-            CURRENT = next;
+            k.current = next;
             probe::show_task(next);
         }
         SLICE_LEFT = SLICE;
         #[cfg(feature = "bench-detail")]
         detail::record(&raw mut detail::NEXT_TASK, t0);
-        // `next`, not CURRENT: a `static mut` is re-read from RAM after every store.
         SAVED_SP[next]
     }
 }
@@ -357,41 +321,6 @@ pub mod detail {
     }
 }
 
-/// The highest-priority Ready task. Equal priorities are scanned starting just after
-/// the current task, so they rotate; the current task itself comes last.
-///
-/// Idle is always Ready and is the only task at priority 0 (`spawn` checks), so it is
-/// the starting answer and any Ready task with a higher priority replaces it. Only a
-/// strictly higher one replaces the best so far, so among equals the first in scan
-/// order wins.
-///
-/// M6 history: the first version wrapped a single index with `(first + i) % TASKS`. The
-/// AVR has no divide instruction, and that became a call to the 32-bit software
-/// multiply `__mulsi3` on every pass: 416 of the 502 cycles `next_task` took. Two plain
-/// range loops avoid the wrap entirely, and because `t` comes from `a..TASKS`, the
-/// compiler can see it is in bounds and drops the per-access bounds checks too.
-unsafe fn pick() -> usize {
-    unsafe {
-        // MAIN is TASKS, so "MAIN or the last task" both start the scan at 0.
-        let start = if CURRENT + 1 >= TASKS { 0 } else { CURRENT + 1 };
-        let mut best = IDLE;
-        let mut best_prio = 0;
-        let mut consider = |t: usize| {
-            if STATE[t] == State::Ready && PRIO[t] > best_prio {
-                best = t;
-                best_prio = PRIO[t];
-            }
-        };
-        for t in start..TASKS {
-            consider(t);
-        }
-        for t in 0..start {
-            consider(t);
-        }
-        best
-    }
-}
-
 /// Sleeps until tick `deadline`, letting lower-priority tasks run meanwhile.
 /// Returns at once if the deadline has already passed.
 pub fn sleep_until(deadline: u32) {
@@ -399,41 +328,10 @@ pub fn sleep_until(deadline: u32) {
         if tick::reached(deadline) {
             return;
         }
-        WAKE_AT[CURRENT] = deadline;
-        STATE[CURRENT] = State::Sleeping;
-        insert_sleeper(CURRENT, deadline);
+        // SAFETY: only tasks sleep, so current is a task id.
+        k().sleep(deadline);
         yield_now(); // resumes here, still inside the critical section, once woken
     });
-}
-
-/// Links task `id` into SLEEPERS in deadline order, after any task with the same
-/// deadline. Interrupts are off.
-///
-/// Every pending deadline lies less than FAR ticks ahead, so the signed difference of
-/// two of them says which comes first, even across the u32 wrap, without reading the
-/// time.
-unsafe fn insert_sleeper(id: usize, deadline: u32) {
-    unsafe {
-        let mut prev = NONE;
-        let mut next = SLEEPERS;
-        while next != NONE {
-            // SAFETY: only task ids are ever linked into the list.
-            core::hint::assert_unchecked(next < TASKS);
-            if (WAKE_AT[next].wrapping_sub(deadline) as i32) > 0 {
-                break;
-            }
-            prev = next;
-            next = NEXT_SLEEPER[next];
-        }
-        NEXT_SLEEPER[id] = next;
-        if prev == NONE {
-            SLEEPERS = id;
-            NEXT_WAKE = deadline; // the new head
-        } else {
-            core::hint::assert_unchecked(prev < TASKS);
-            NEXT_SLEEPER[prev] = id;
-        }
-    }
 }
 
 /// The idle task: runs only when nothing else is Ready, and halts the CPU until the
@@ -446,20 +344,20 @@ pub extern "C" fn idle() -> ! {
     // UART running, so the tick still wakes us.
     unsafe { CPU::steal() }.smcr().write(|w| w.sm().idle().se().set_bit());
     loop {
-        // Interrupts off from reading NEXT_WAKE to `sleep`, so the tick can't change it
+        // Interrupts off from reading `next_wake` to `sleep`, so the tick can't change it
         // or end the period in between. Then lower the awake pin (D26) and sleep: the AVR
         // always executes the instruction after `sei` before it takes an interrupt, so a
         // tick can't land between `cbi` and `sleep` and leave the pin low while the CPU
         // is awake.
         // SAFETY: interrupts are on again before `sleep`, so a wake-up will come; the
-        // `asm!` blocks are compiler barriers, so the NEXT_WAKE read stays between them.
+        // `asm!` blocks are compiler barriers, so the `next_wake` read stays between them.
         unsafe {
             asm!("cli");
             // Idle can run through many interrupts without a switch; charging it here
             // keeps its gaps shorter than the run clock's wrap (see `run_clock`).
             #[cfg(not(feature = "bench"))]
-            run_clock::charge();
-            tick::stretch_until(NEXT_WAKE);
+            run_clock::charge(IDLE);
+            tick::stretch_until(k().next_wake);
             asm!("cbi 0x02, 4", "sei", "sleep");
         }
     }
@@ -469,37 +367,27 @@ pub extern "C" fn idle() -> ! {
 /// wakes the tasks waiting on it, switching at once if one outranks the caller.
 /// For signalling between tasks. With an initial count of 1 it works as a lock, but one
 /// without an owner (any task may `give`), so it can't lend priorities: use `Mutex`.
-pub struct Semaphore {
-    count: UnsafeCell<u8>,
-}
-
-// SAFETY: `count` is only touched inside interrupt::free.
-unsafe impl Sync for Semaphore {}
+pub struct Semaphore(kernel::Semaphore);
 
 impl Semaphore {
     pub const fn new(count: u8) -> Self {
-        Semaphore { count: UnsafeCell::new(count) }
-    }
-
-    fn chan(&self) -> *const () {
-        self as *const Self as *const ()
+        Semaphore(kernel::Semaphore::new(count))
     }
 
     pub fn take(&self) {
         interrupt::free(|_| unsafe {
-            while *self.count.get() == 0 {
-                block_on(self.chan()); // resumes here once a `give` has woken us
+            while !self.0.try_take() {
+                block_on(self.0.chan()); // resumes here once a `give` has woken us
             }
-            *self.count.get() -= 1;
         });
     }
 
     pub fn give(&self) {
         interrupt::free(|_| unsafe {
-            *self.count.get() = (*self.count.get()).saturating_add(1);
-            // SAFETY: only tasks give, so CURRENT is a task id.
-            core::hint::assert_unchecked(CURRENT < TASKS);
-            if wake(self.chan(), PRIO[CURRENT]) {
+            self.0.add();
+            let k = k();
+            // SAFETY: only tasks give, so current is a task id.
+            if k.wake(self.0.chan(), k.current_prio()) {
                 yield_now();
             }
         });
@@ -526,110 +414,28 @@ impl Semaphore {
 ///
 /// FreeRTOS's mutexes inherit too, with two simplifications: the boost goes only to
 /// the direct owner, and a task keeps it until it has released every mutex it holds.
-pub struct Mutex {
-    /// The owning task's id, or NONE.
-    owner: UnsafeCell<usize>,
-    /// How many tasks are blocked on it. With none, `unlock` has nothing to hand over
-    /// and no priority to give back, and skips its scan over the tasks.
-    waiters: UnsafeCell<u8>,
-}
-
-// SAFETY: both fields are only touched inside interrupt::free.
-unsafe impl Sync for Mutex {}
+pub struct Mutex(kernel::Mutex);
 
 impl Mutex {
     pub const fn new() -> Self {
-        Mutex { owner: UnsafeCell::new(NONE), waiters: UnsafeCell::new(0) }
-    }
-
-    fn chan(&self) -> *const () {
-        self as *const Self as *const ()
+        Mutex(kernel::Mutex::new())
     }
 
     pub fn lock(&self) {
         interrupt::free(|_| unsafe {
-            // SAFETY: only tasks lock, so CURRENT is a task id.
-            core::hint::assert_unchecked(CURRENT < TASKS);
-            let me = CURRENT;
-            let owner = *self.owner.get();
-            if owner == NONE {
-                *self.owner.get() = me;
-                return;
+            // SAFETY: only tasks lock, so current is a task id; mutexes are statics.
+            if k().lock(&self.0) {
+                // `unlock` makes us the owner and clears our wait before it wakes us.
+                block_on(self.0.chan());
             }
-            assert!(owner != me, "locking a mutex this task already holds");
-            self.lend(PRIO[me]);
-            *self.waiters.get() += 1;
-            WANTS[me] = self;
-            // `unlock` makes us the owner and clears WANTS before it wakes us.
-            block_on(self.chan());
         });
-    }
-
-    /// Raises this mutex's owner to `prio`, then the owner of the mutex *that* task is
-    /// waiting for, and so on down the chain. It stops at the first owner already at
-    /// `prio` or above: every owner further down is at least as high, because each one
-    /// was raised to its waiter's priority when that waiter blocked. So the walk ends,
-    /// even around a deadlock cycle, with every task raised at most once.
-    unsafe fn lend(&self, prio: u8) {
-        unsafe {
-            let mut m: *const Mutex = self;
-            loop {
-                let owner = *(*m).owner.get();
-                // SAFETY: a mutex someone waits for has an owner, a task id.
-                core::hint::assert_unchecked(owner < TASKS);
-                if PRIO[owner] >= prio {
-                    return;
-                }
-                PRIO[owner] = prio;
-                m = WANTS[owner];
-                if m.is_null() {
-                    return;
-                }
-            }
-        }
     }
 
     pub fn unlock(&self) {
         interrupt::free(|_| unsafe {
-            // SAFETY: only tasks unlock, so CURRENT is a task id.
-            core::hint::assert_unchecked(CURRENT < TASKS);
-            let me = CURRENT;
-            assert!(*self.owner.get() == me, "unlocking a mutex this task doesn't hold");
-            // Nobody waiting: nobody to hand over to, and no priority to give back. Any
-            // boost we have comes from waiters on our other mutexes, who still wait.
-            if *self.waiters.get() == 0 {
-                *self.owner.get() = NONE;
-                return;
-            }
-            // One pass over the tasks finds both the next owner (the highest-priority
-            // waiter for this mutex) and the priority we keep: our own, or that of a
-            // task still waiting for another mutex we hold.
-            let (mut next, mut next_prio) = (NONE, 0);
-            let mut keep = BASE_PRIO[me];
-            for t in 0..TASKS {
-                let m = WANTS[t];
-                if m.is_null() {
-                    continue;
-                }
-                if m == self as *const Mutex {
-                    if PRIO[t] > next_prio {
-                        (next, next_prio) = (t, PRIO[t]);
-                    }
-                } else if *(*m).owner.get() == me && PRIO[t] > keep {
-                    keep = PRIO[t];
-                }
-            }
-            PRIO[me] = keep;
-            *self.owner.get() = next;
-            if next != NONE {
-                core::hint::assert_unchecked(next < TASKS);
-                *self.waiters.get() -= 1;
-                WANTS[next] = null();
-                WAITING_ON[next] = null();
-                STATE[next] = State::Ready;
-                if next_prio > keep {
-                    yield_now();
-                }
+            // SAFETY: as in `lock`.
+            if k().unlock(&self.0) {
+                yield_now();
             }
         });
     }
@@ -641,27 +447,9 @@ impl Mutex {
 /// its critical section and should check its condition again.
 pub unsafe fn block_on(chan: *const ()) {
     unsafe {
-        // SAFETY: only tasks block, so CURRENT is a task id.
-        core::hint::assert_unchecked(CURRENT < TASKS);
-        STATE[CURRENT] = State::Blocked;
-        WAITING_ON[CURRENT] = chan;
+        // SAFETY: only tasks block, so `current` is a task id.
+        k().block(chan);
         yield_now();
-    }
-}
-
-/// Makes every task blocked on `chan` Ready. True if one of them has a higher priority
-/// than `prio`. Interrupts must be off.
-unsafe fn wake(chan: *const (), prio: u8) -> bool {
-    unsafe {
-        let mut outranked = false;
-        for t in 0..TASKS {
-            if STATE[t] == State::Blocked && WAITING_ON[t] == chan {
-                STATE[t] = State::Ready;
-                WAITING_ON[t] = null();
-                outranked |= PRIO[t] > prio;
-            }
-        }
-        outranked
     }
 }
 
@@ -670,12 +458,12 @@ unsafe fn wake(chan: *const (), prio: u8) -> bool {
 /// file for how a switch from inside a handler works).
 pub unsafe fn wake_from_isr(chan: *const ()) {
     unsafe {
-        if CURRENT == MAIN {
-            wake(chan, u8::MAX); // before `start`, which will pick the best task anyway
+        let k = k();
+        if k.current == MAIN {
+            k.wake(chan, u8::MAX); // before `start`, which will pick the best task anyway
             return;
         }
-        core::hint::assert_unchecked(CURRENT < TASKS);
-        if wake(chan, PRIO[CURRENT]) {
+        if k.wake(chan, k.current_prio()) {
             // The CPU may have been idle in a stretched tick period. The woken task needs
             // the right time and its 1 ms ticks, so end the stretch at the next ms.
             tick::cut_stretch();
@@ -692,12 +480,12 @@ pub fn switches() -> u32 {
 
 /// Task `id`'s priority and state, for `top`.
 pub fn task_info(id: usize) -> (u8, State) {
-    interrupt::free(|_| unsafe { (PRIO[id], STATE[id]) })
+    interrupt::free(|_| { let k = k(); (k.prio[id], k.state[id]) })
 }
 
 /// The task running now.
 pub fn current() -> usize {
-    interrupt::free(|_| unsafe { CURRENT })
+    interrupt::free(|_| k().current)
 }
 
 /// Per-task CPU time, FreeRTOS's "run-time stats": Timer3 runs at F_CPU/64, the same 4 µs
@@ -711,7 +499,7 @@ pub fn current() -> usize {
 /// which keep Timer3 as a cycle counter and measure the bare switch.
 #[cfg(not(feature = "bench"))]
 mod run_clock {
-    use super::{CURRENT, TASKS};
+    use super::TASKS;
     use arduino_hal::pac::TC3;
 
     /// Counts charged to each task, plus a slot for the boot context (MAIN).
@@ -724,14 +512,15 @@ mod run_clock {
         tc3.tccr3b().write(|w| w.cs3().prescale_64());
     }
 
-    /// Charges the running task for the counts since it was last charged. Interrupts off.
+    /// Charges `current`, the running task, for the counts since it was last charged.
+    /// Interrupts off.
     #[inline(always)]
-    pub unsafe fn charge() {
+    pub unsafe fn charge(current: usize) {
         unsafe {
             // SAFETY: `start` configured Timer3; the 16-bit read needs interrupts off.
             let now = TC3::steal().tcnt3().read().bits();
-            core::hint::assert_unchecked(CURRENT <= TASKS);
-            RUN[CURRENT] = RUN[CURRENT].wrapping_add(now.wrapping_sub(SINCE) as u32);
+            core::hint::assert_unchecked(current <= TASKS);
+            RUN[current] = RUN[current].wrapping_add(now.wrapping_sub(SINCE) as u32);
             SINCE = now;
         }
     }
@@ -746,7 +535,7 @@ pub use run_clock::start as start_run_clock;
 #[cfg(not(feature = "bench"))]
 pub fn cpu_counts() -> [u32; TASKS] {
     interrupt::free(|_| unsafe {
-        run_clock::charge();
+        run_clock::charge(k().current);
         let run = &*addr_of!(run_clock::RUN);
         core::array::from_fn(|id| run[id])
     })

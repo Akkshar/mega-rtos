@@ -424,10 +424,15 @@ dependencies = [
  "arduino-hal",
  "avr-device",
  "embedded-hal 1.0.0",
+ "mega-rtos-kernel",
  "nb 1.1.0",
  "panic-halt",
  "ufmt",
 ]
+
+[[package]]
+name = "mega-rtos-kernel"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"

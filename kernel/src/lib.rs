@@ -1,0 +1,451 @@
+//! mega-rtos's scheduling decisions as plain code over plain data: which task runs next,
+//! the sorted list of sleepers, wait channels, semaphore counts and mutex ownership with
+//! priority inheritance. Nothing here touches registers, interrupts or stacks, so it
+//! builds and is unit-tested on a PC (`cargo test`, see the README).
+//!
+//! The firmware's `sched` module keeps one [`Sched`] in a static and calls into it with
+//! interrupts off. It does the mechanism itself: critical sections, saving and restoring
+//! registers, and switching stacks whenever a function here says a switch is due.
+//!
+//! The hot paths (`pick`, the tick's `wake_due`, the semaphore and mutex fast paths) are
+//! `#[inline(always)]`: inlined against the firmware's static, they compile to absolute
+//! loads and stores, as the separate statics before them did. Moving here cost the bench
+//! nothing measurable (README, "The kernel crate").
+#![cfg_attr(not(test), no_std)]
+
+use core::cell::UnsafeCell;
+use core::hint::assert_unchecked;
+use core::ptr::null;
+
+/// Ends the sleeper list; an unowned mutex's owner.
+pub const NONE: usize = usize::MAX;
+/// Task 0 is the idle task, the only one at priority 0.
+pub const IDLE: usize = 0;
+/// About 24.8 days of ticks: the furthest ahead a wrapping `u32` comparison can see.
+pub const FAR: u32 = i32::MAX as u32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Ready,
+    Sleeping,
+    Blocked,
+}
+
+/// The scheduler's state for `N` tasks. Task ids are `0..N`; `current == N` means the
+/// boot context, before the first switch.
+///
+/// The methods marked `unsafe` rely on the invariants this type keeps: `current` is a
+/// task id or `N`, the sleeper list links only task ids, and a mutex somebody waits for
+/// has an owner. They use those as hints that remove bounds checks on the AVR; the
+/// fields are public for the firmware's `spawn` and `top`, which must keep them.
+pub struct Sched<const N: usize> {
+    pub current: usize,
+    pub state: [State; N],
+    /// The priority each task runs at: its own (`base_prio`), or higher while it holds a
+    /// mutex a higher-priority task is waiting for.
+    pub prio: [u8; N],
+    pub base_prio: [u8; N],
+    /// The mutex each task is blocked on, or null. `lock` follows these from owner to
+    /// owner to pass a priority boost down a chain of locks.
+    pub wants: [*const Mutex; N],
+    /// What each Blocked task waits for: any address works as a wait channel (a
+    /// semaphore, a UART buffer), as with Unix's sleep/wakeup.
+    pub waiting_on: [*const (); N],
+    pub wake_at: [u32; N],
+    /// The sleeping tasks as a linked list sorted by deadline, soonest first (FreeRTOS
+    /// keeps its delayed tasks the same way): `sleepers` is the first, `next_sleeper[t]`
+    /// the one after `t`, `NONE` ends the list. `sleep` inserts in order, in the task's
+    /// own time, so the tick only ever looks at the head.
+    pub sleepers: usize,
+    pub next_sleeper: [usize; N],
+    /// The head's deadline, or `FAR` ticks ahead when nobody sleeps. The tick compares
+    /// the time with this one value and does nothing else unless it has come.
+    pub next_wake: u32,
+}
+
+impl<const N: usize> Sched<N> {
+    pub const fn new() -> Self {
+        Sched {
+            current: N,
+            state: [State::Ready; N],
+            prio: [0; N],
+            base_prio: [0; N],
+            wants: [null(); N],
+            waiting_on: [null(); N],
+            wake_at: [0; N],
+            sleepers: NONE,
+            next_sleeper: [NONE; N],
+            next_wake: FAR,
+        }
+    }
+
+    /// Registers task `id` at priority `prio`, Ready. Only the idle task may have
+    /// priority 0, because `pick` falls back to it.
+    pub fn add(&mut self, id: usize, prio: u8) {
+        assert!((id == IDLE) == (prio == 0), "idle, and only idle, has priority 0");
+        self.prio[id] = prio;
+        self.base_prio[id] = prio;
+        self.state[id] = State::Ready;
+    }
+
+    /// The highest-priority Ready task. Equal priorities are scanned starting just after
+    /// the current task, so they rotate; the current task itself comes last.
+    ///
+    /// Idle is always Ready and is the only task at priority 0, so it is the starting
+    /// answer and any Ready task with a higher priority replaces it. Only a strictly
+    /// higher one replaces the best so far, so among equals the first in scan order wins.
+    ///
+    /// M6 history: the first version wrapped a single index with `(first + i) % TASKS`.
+    /// The AVR has no divide instruction, and that became a call to the 32-bit software
+    /// multiply `__mulsi3` on every pass: 416 of the 502 cycles `next_task` took. Two
+    /// plain range loops avoid the wrap entirely, and because `t` comes from `a..N`, the
+    /// compiler can see it is in bounds and drops the per-access bounds checks too.
+    #[inline(always)]
+    pub fn pick(&self) -> usize {
+        // Byte-wide indices (N is at most 255, checked at compile time): with usize ones
+        // the AVR build kept a 16-bit index and a pointer live together and had to save
+        // four more registers on every switch.
+        const { assert!(N <= u8::MAX as usize, "task ids must fit in a byte") };
+        let n = N as u8;
+        // The boot context is N, so "boot context or the last task" both start at 0.
+        let start = if self.current + 1 >= N { 0 } else { self.current as u8 + 1 };
+        let mut best = IDLE as u8;
+        let mut best_prio = 0;
+        let mut consider = |t: u8| {
+            let t_ = t as usize;
+            if self.state[t_] == State::Ready && self.prio[t_] > best_prio {
+                best = t;
+                best_prio = self.prio[t_];
+            }
+        };
+        for t in start..n {
+            consider(t);
+        }
+        for t in 0..start {
+            consider(t);
+        }
+        best as usize
+    }
+
+    /// Puts the current task to sleep until tick `deadline`. The caller has checked that
+    /// the deadline hasn't passed, and switches away afterwards.
+    ///
+    /// # Safety
+    /// `current` must be a task id.
+    #[inline(always)]
+    pub unsafe fn sleep(&mut self, deadline: u32) {
+        let id = self.current;
+        unsafe { assert_unchecked(id < N) };
+        self.wake_at[id] = deadline;
+        self.state[id] = State::Sleeping;
+        unsafe { self.insert_sleeper(id, deadline) };
+    }
+
+    /// Links task `id` into the sleeper list in deadline order, after any task with the
+    /// same deadline.
+    ///
+    /// Every pending deadline lies less than FAR ticks ahead, so the signed difference of
+    /// two of them says which comes first, even across the u32 wrap, without reading the
+    /// time.
+    ///
+    /// # Safety
+    /// The list may link only task ids (`Sched` keeps that).
+    #[inline(always)]
+    unsafe fn insert_sleeper(&mut self, id: usize, deadline: u32) {
+        let mut prev = NONE;
+        let mut next = self.sleepers;
+        while next != NONE {
+            unsafe { assert_unchecked(next < N) };
+            if (self.wake_at[next].wrapping_sub(deadline) as i32) > 0 {
+                break;
+            }
+            prev = next;
+            next = self.next_sleeper[next];
+        }
+        self.next_sleeper[id] = next;
+        if prev == NONE {
+            self.sleepers = id;
+            self.next_wake = deadline; // the new head
+        } else {
+            unsafe { assert_unchecked(prev < N) };
+            self.next_sleeper[prev] = id;
+        }
+    }
+
+    /// At tick `now`: pops every task whose deadline has come off the front of the
+    /// sleeper list and makes it Ready, then points `next_wake` at the new head. True if
+    /// a woken task outranks `prio`, the running task's.
+    ///
+    /// # Safety
+    /// The list may link only task ids (`Sched` keeps that).
+    #[inline(always)]
+    pub unsafe fn wake_due(&mut self, now: u32, prio: u8) -> bool {
+        let mut outranked = false;
+        while self.sleepers != NONE {
+            let t = self.sleepers;
+            unsafe { assert_unchecked(t < N) };
+            if (now.wrapping_sub(self.wake_at[t]) as i32) < 0 {
+                break; // sorted: everyone after this one is due later still
+            }
+            self.sleepers = self.next_sleeper[t];
+            self.state[t] = State::Ready;
+            outranked |= self.prio[t] > prio;
+        }
+        self.next_wake = if self.sleepers == NONE {
+            now.wrapping_add(FAR)
+        } else {
+            unsafe { assert_unchecked(self.sleepers < N) };
+            self.wake_at[self.sleepers]
+        };
+        outranked
+    }
+
+    /// Marks the current task Blocked on wait channel `chan`. The caller switches away
+    /// afterwards, and checks its condition again when it is woken.
+    ///
+    /// # Safety
+    /// `current` must be a task id.
+    #[inline(always)]
+    pub unsafe fn block(&mut self, chan: *const ()) {
+        let id = self.current;
+        unsafe { assert_unchecked(id < N) };
+        self.state[id] = State::Blocked;
+        self.waiting_on[id] = chan;
+    }
+
+    /// Makes every task blocked on `chan` Ready. True if one of them has a higher
+    /// priority than `prio`.
+    #[inline(always)]
+    pub fn wake(&mut self, chan: *const (), prio: u8) -> bool {
+        let mut outranked = false;
+        for t in 0..N {
+            if self.state[t] == State::Blocked && self.waiting_on[t] == chan {
+                self.state[t] = State::Ready;
+                self.waiting_on[t] = null();
+                outranked |= self.prio[t] > prio;
+            }
+        }
+        outranked
+    }
+
+    /// The current task's priority.
+    ///
+    /// # Safety
+    /// `current` must be a task id.
+    #[inline(always)]
+    pub unsafe fn current_prio(&self) -> u8 {
+        unsafe { assert_unchecked(self.current < N) };
+        self.prio[self.current]
+    }
+
+    /// The current task takes `m` if it is free (false: done). If another task holds it,
+    /// lends that owner the current task's priority and records the wait (true): the
+    /// caller then blocks on `m.chan()`, and `unlock` makes it the owner before waking it.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and every mutex in `wants` must still exist.
+    #[inline(always)]
+    pub unsafe fn lock(&mut self, m: &Mutex) -> bool {
+        let me = self.current;
+        unsafe {
+            assert_unchecked(me < N);
+            let owner = *m.owner.get();
+            if owner == NONE {
+                *m.owner.get() = me;
+                return false;
+            }
+            assert!(owner != me, "locking a mutex this task already holds");
+            self.lend(m, self.prio[me]);
+            *m.waiters.get() += 1;
+        }
+        self.wants[me] = m;
+        true
+    }
+
+    /// Raises `m`'s owner to `prio`, then the owner of the mutex *that* task is waiting
+    /// for, and so on down the chain. It stops at the first owner already at `prio` or
+    /// above: every owner further down is at least as high, because each one was raised
+    /// to its waiter's priority when that waiter blocked. So the walk ends, even around a
+    /// deadlock cycle, with every task raised at most once.
+    unsafe fn lend(&mut self, m: &Mutex, prio: u8) {
+        let mut m: *const Mutex = m;
+        loop {
+            unsafe {
+                let owner = *(*m).owner.get();
+                // A mutex someone waits for has an owner, a task id.
+                assert_unchecked(owner < N);
+                if self.prio[owner] >= prio {
+                    return;
+                }
+                self.prio[owner] = prio;
+                m = self.wants[owner];
+            }
+            if m.is_null() {
+                return;
+            }
+        }
+    }
+
+    /// The current task releases `m`. It goes straight to the highest-priority waiter
+    /// (the lowest task id among equals), which becomes Ready, so a lower-priority task
+    /// can't take it in between. The caller drops back to its own priority, or to the
+    /// highest priority still waiting for another mutex it holds. True if the new owner
+    /// now outranks the caller, which should then switch to it.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and every mutex in `wants` must still exist.
+    #[inline(always)]
+    pub unsafe fn unlock(&mut self, m: &Mutex) -> bool {
+        let me = self.current;
+        unsafe {
+            assert_unchecked(me < N);
+            assert!(*m.owner.get() == me, "unlocking a mutex this task doesn't hold");
+            // Nobody waiting: nobody to hand over to, and no priority to give back. Any
+            // boost we have comes from waiters on our other mutexes, who still wait.
+            if *m.waiters.get() == 0 {
+                *m.owner.get() = NONE;
+                return false;
+            }
+        }
+        // One pass over the tasks finds both the next owner (the highest-priority waiter
+        // for this mutex) and the priority we keep: our own, or that of a task still
+        // waiting for another mutex we hold.
+        let (mut next, mut next_prio) = (NONE, 0);
+        let mut keep = self.base_prio[me];
+        for t in 0..N {
+            let w = self.wants[t];
+            if w.is_null() {
+                continue;
+            }
+            if w == m as *const Mutex {
+                if self.prio[t] > next_prio {
+                    (next, next_prio) = (t, self.prio[t]);
+                }
+            } else if unsafe { *(*w).owner.get() } == me && self.prio[t] > keep {
+                keep = self.prio[t];
+            }
+        }
+        self.prio[me] = keep;
+        unsafe { *m.owner.get() = next };
+        if next == NONE {
+            return false;
+        }
+        unsafe {
+            assert_unchecked(next < N);
+            *m.waiters.get() -= 1;
+        }
+        self.wants[next] = null();
+        self.waiting_on[next] = null();
+        self.state[next] = State::Ready;
+        next_prio > keep
+    }
+}
+
+impl<const N: usize> Default for Sched<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A counting semaphore's count. The firmware's `sched::Semaphore` wraps it with the
+/// blocking: `take` waits on `chan()` while `try_take` fails, `give` adds one and wakes
+/// the tasks waiting on `chan()`.
+pub struct Semaphore {
+    count: UnsafeCell<u8>,
+}
+
+// SAFETY: `count` is only touched with interrupts off (the `unsafe` methods say so).
+unsafe impl Sync for Semaphore {}
+
+impl Semaphore {
+    pub const fn new(count: u8) -> Self {
+        Semaphore { count: UnsafeCell::new(count) }
+    }
+
+    /// Its wait channel: its own address.
+    pub fn chan(&self) -> *const () {
+        self as *const Self as *const ()
+    }
+
+    /// Takes one if the count isn't 0.
+    ///
+    /// # Safety
+    /// Nothing else may touch the count meanwhile (on the AVR: interrupts off).
+    #[inline(always)]
+    pub unsafe fn try_take(&self) -> bool {
+        unsafe {
+            if *self.count.get() == 0 {
+                return false;
+            }
+            *self.count.get() -= 1;
+        }
+        true
+    }
+
+    /// Adds one, stopping at 255.
+    ///
+    /// # Safety
+    /// Nothing else may touch the count meanwhile (on the AVR: interrupts off).
+    #[inline(always)]
+    pub unsafe fn add(&self) {
+        unsafe { *self.count.get() = (*self.count.get()).saturating_add(1) };
+    }
+
+    /// The count now (for tests and `top`).
+    ///
+    /// # Safety
+    /// Nothing else may touch the count meanwhile.
+    pub unsafe fn count(&self) -> u8 {
+        unsafe { *self.count.get() }
+    }
+}
+
+/// A lock's owner and waiter count. [`Sched::lock`] and [`Sched::unlock`] do the rest:
+/// priority inheritance along chains of locks, and handing the lock straight to the
+/// highest-priority waiter. The firmware's `sched::Mutex` wraps it with the blocking.
+pub struct Mutex {
+    /// The owning task's id, or NONE.
+    owner: UnsafeCell<usize>,
+    /// How many tasks are blocked on it. With none, `unlock` has nothing to hand over
+    /// and no priority to give back, and skips its scan over the tasks.
+    waiters: UnsafeCell<u8>,
+}
+
+// SAFETY: both fields are only touched with interrupts off (the `unsafe` methods say so).
+unsafe impl Sync for Mutex {}
+
+impl Mutex {
+    pub const fn new() -> Self {
+        Mutex { owner: UnsafeCell::new(NONE), waiters: UnsafeCell::new(0) }
+    }
+
+    /// Its wait channel: its own address.
+    pub fn chan(&self) -> *const () {
+        self as *const Self as *const ()
+    }
+
+    /// The owner's task id, or `NONE`.
+    ///
+    /// # Safety
+    /// Nothing else may touch the mutex meanwhile.
+    pub unsafe fn owner(&self) -> usize {
+        unsafe { *self.owner.get() }
+    }
+
+    /// How many tasks wait for it.
+    ///
+    /// # Safety
+    /// Nothing else may touch the mutex meanwhile.
+    pub unsafe fn waiters(&self) -> u8 {
+        unsafe { *self.waiters.get() }
+    }
+}
+
+impl Default for Mutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests;

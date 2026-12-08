@@ -116,7 +116,8 @@ fn end_long_period() {
 ///
 /// Tasks only ever run in 1 ms periods with TICKS up to date: the tick ends a stretch
 /// before it wakes anyone, and an interrupt handler that wakes a task first calls
-/// `cut_stretch`. So nothing can move NEXT_WAKE earlier while a stretch runs.
+/// `cut_stretch`. So nothing can move the scheduler's next wake-up earlier while a stretch
+/// runs.
 pub fn stretch_until(wake: u32) {
     interrupt::free(|cs| {
         // Already stretched: another interrupt (the UART's) woke the CPU and then let
