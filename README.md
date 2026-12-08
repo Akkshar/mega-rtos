@@ -67,11 +67,13 @@ Each milestone ends with a number you measured, not just "it works".
   other (cost under M6).
 - [x] **M4: preemption.** Switch tasks from the Timer1 ISR: round-robin first, then fixed priorities.
   Write the running task's ID to PORTA (D23–D25) so the analyser shows a scheduler timeline.
-  *Code done 2026-11-29*: the Timer1 vector is our own naked `__vector_17` = `call preempt; reti`, and
-  `preempt` saves the same frame as `yield_now`, so either path can resume a task the other suspended.
-  A preempted task resumes into that `reti`, which turns interrupts back on (FreeRTOS's AVR trick).
-  Verified: vector 17 jumps to it, and `preempt` pushes and pops 35 registers each. Priorities moved
-  to M5, because they need tasks that can actually sleep.
+  *Code done 2026-11-29*: the Timer1 vector was our own naked `__vector_17` = `call preempt; reti`,
+  and `preempt` saved the same frame as `yield_now`, so either path could resume a task the other
+  suspended. A preempted task resumed into that `reti`, which turned interrupts back on (FreeRTOS's
+  AVR trick). Verified: vector 17 jumped to it, and `preempt` pushed and popped 35 registers each.
+  Priorities moved to M5, because they need tasks that can actually sleep. Since 2026-12-08 the
+  vector saves and restores the frame itself and ends in `ret`, because the `reti` path crashed this
+  board ([The bench reset bug](#the-bench-reset-bug)).
   *Ran on the board 2026-12-07*: the D23–D25 timeline shows every demo task at its expected rate (M6).
 - [x] **M5: primitives.** `sleep(ticks)`, a semaphore/mutex, and an idle task that uses sleep mode.
   *Code done 2026-11-29*: fixed priorities (highest Ready task runs, equal priorities share 5 ms
@@ -102,8 +104,8 @@ Each milestone ends with a number you measured, not just "it works".
   | Demo task timeline, 2 s on D23–D25 | idle 97.3 %; `report` 2 runs, `blink` 8, `consumer` 20, `producer` 20; 37.1 switches/s |
   | Demo: tick → woken `producer` chosen (ID on D23–D25), 20 wakes | min 38.25, median **38.5**, max 42.5 µs |
 
-  The handler's toggle comes after `preempt` saves the whole 38-byte frame, which is about 77 of the
-  ~160 latency cycles.
+  The handler's toggle comes after the whole 38-byte frame is saved (by `preempt` then, by the vector
+  itself now), which is about 77 of the ~160 latency cycles.
 
   **Cooperative vs preemptive.** In the `bench-preempt` build two tasks of equal priority spin
   without yielding, so only the end of a 5 ms slice can switch them. Each task drives D25 from its own
@@ -122,10 +124,11 @@ Each milestone ends with a number you measured, not just "it works".
   A preemptive switch costs about 220 cycles more than a cooperative one (557 vs 338). About 25 of
   them are getting in and out of an interrupt: the 5-cycle interrupt response (the CPU finishes the
   current instruction and pushes a 3-byte PC), the vector's `jmp`, the `reti`, and one more call level
-  (`preempt` → `on_tick` → `next_task`). The other ~190 are `on_tick`'s bookkeeping: count the tick (a
+  (`preempt` → `on_tick` → `next_task`; the [reset bug fix](#the-bench-reset-bug) has since removed
+  `preempt` and the `reti`). The other ~190 are `on_tick`'s bookkeeping: count the tick (a
   `u32`, inside a critical section), toggle D22, check every task for an expired sleep, and count down
   the slice. 40 of those cycles are spent saving and restoring ten callee-saved registers that
-  `preempt` has already saved. The demo's handler is heavier: it saves 16 registers there, because its
+  `preempt` had already saved. The demo's handler is heavier: it saves 16 registers there, because its
   tasks really sleep and its wake-up scan compares a `u32` deadline per task (in the bench builds no
   task ever sleeps, and LTO folds most of that scan away). That, plus waking the CPU from idle sleep
   (5 cycles), is why the demo's ISR latency is ~1 µs longer, and why choosing a woken task takes
@@ -159,7 +162,8 @@ Each milestone ends with a number you measured, not just "it works".
 
   Tried and dropped: `u8` instead of `usize` indices in `pick()`. LLVM switched to pointer walking,
   needed more registers and produced 9 more instruction words, so smaller types aren't automatically
-  faster on an 8-bit CPU; check the disassembly. Also tried for `on_tick`'s saved registers: reading
+  faster on an 8-bit CPU; check the disassembly. (With the state in one struct it went the other way:
+  see [The kernel crate](#the-kernel-crate).) Also tried for `on_tick`'s saved registers: reading
   the running task's priority once before the wake-up loop (bench 10 → 5 saved registers, but demo
   16 → 18) and moving the loop out of line (the loop itself still needed 14 in the demo). The
   registers belong to the per-tick scan, so the fix is to not scan on every tick.
@@ -173,7 +177,8 @@ Each milestone ends with a number you measured, not just "it works".
 - [x] **M7: hardware-in-the-loop CI.** A self-hosted runner on the machine the Mega is plugged into
   flashes it, runs the benchmark, the priority-inversion test and the demo, and checks the serial
   output (later: analyser timings too).
-  *Workflows*: `.github/workflows/build.yml` (GitHub-hosted, on every push: all builds + tool tests)
+  *Workflows*: `.github/workflows/build.yml` (GitHub-hosted, on every push: all builds, the tool
+  tests and the [kernel crate](#the-kernel-crate)'s unit tests)
   and `hil.yml` (self-hosted runner labelled `mega2560`: flash, run, check, upload the logs).
   *Runner registered 2026-11-29*: the Mega is plugged into the laptop (not the Pi, as first
   planned), so the runner runs there as the logged-in user rather than as a service, to use the
@@ -193,6 +198,22 @@ Each milestone ends with a number you measured, not just "it works".
   Every number matches the runs by hand. Two Windows problems had to be fixed first; see the
   setup notes under [Measuring and testing](#measuring-m6-and-testing-m7).
 
+  *Stricter checks since 2026-12-08*: that first green run passed while the bench build was
+  restarting about once a second ([The bench reset bug](#the-bench-reset-bug)), because the checks
+  only asked whether the right lines came out. Now every mode also checks that the board booted
+  exactly once (one banner per capture), and the numbers must stay inside performance gates
+  (`GATES` in `tools/hil.py`):
+
+  | Mode | Gates | Now |
+  |---|---|---|
+  | bench | round trip min ≤ 720 cycles, slowest round ≤ 1 050, semaphore take+give ≤ 120, mutex lock+unlock ≤ 90 | 664, 950, 109, 74 |
+  | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
+  | demo | busy ≤ 2 %, worst wake after a give ≤ 150 µs, ≤ 30 ticks/s | 1.1 %, 100 µs, 22 |
+
+  Each gate sits a little above what the board measures now, so a regression of a few percent fails
+  the run. A change that is meant to move a number updates its gate in the same commit, and
+  `--gate NAME=VALUE` overrides one for an experiment.
+
 ## After the roadmap: tickless idle
 
 The 1 ms tick woke the CPU 1 000 times a second, even when every task was asleep for the next
@@ -205,7 +226,7 @@ executes the instruction after `sei` before it takes an interrupt, so a tick can
 demo's report line gained `irq/s`.
 
 **Step 1: skip the wake-up scan until the next deadline.** Sleeping tasks sit in a linked list
-sorted by deadline (FreeRTOS keeps its delayed list the same way), and `NEXT_WAKE` caches the head's
+sorted by deadline (FreeRTOS keeps its delayed list the same way), and `next_wake` caches the head's
 deadline. A tick compares the time with that one value, and only when it has come does
 `wake_sleepers` (out of line) pop the due tasks. `on_tick` now saves 2 callee-saved registers
 instead of 16. The work moves to `sleep_until`, which walks the list to insert in order: a sleep
@@ -220,7 +241,7 @@ over the whole capture). The details:
 
 - CTC mode doesn't buffer OCR1A, so a write takes effect at once. Raising it is safe: the counter
   is somewhere in 0–249, below the new value.
-- The idle task runs with interrupts off from reading `NEXT_WAKE` to `sleep`, but the 1 ms compare
+- The idle task runs with interrupts off from reading `next_wake` to `sleep`, but the 1 ms compare
   match may already have come in that time. `stretch_until` writes OCR1A first and then checks the
   compare flag: if it is set, the counter has wrapped, so it goes back to 1 ms and the pending tick
   counts as 1 ms.
@@ -318,7 +339,9 @@ waits on its own address and the UART on its buffers', so one mechanism serves b
 the handler calls `yield_now` itself (FreeRTOS's `portYIELD_FROM_ISR`). The switch frame goes on
 the interrupted task's stack, on top of the registers the handler saved, and when that task is
 picked again it returns through the rest of the handler and its `reti`. Both together take about
-80 B, which is why `STACK_SIZE` went from 256 to 320 B.
+80 B, which is why `STACK_SIZE` went from 256 to 320 B. That is now the one place where a resumed
+task goes through a `reti`, the shape of [the bench reset bug](#the-bench-reset-bug), though the
+handler's own epilogue runs in between. Only the demo's UART does it.
 
 ### Cutting a stretch short
 
@@ -453,8 +476,8 @@ finishes its 3 ms and hands the lock over: `high` waits only for `low`'s critica
 
 ### How the mutex works
 
-- A task's priority is now two numbers: `BASE_PRIO`, as spawned, and `PRIO`, the one the scheduler
-  uses. They differ only while the task holds a mutex that a higher-priority task waits for.
+- A task's priority is now two numbers: `base_prio`, as spawned, and `prio`, the one the scheduler
+  uses (both in `kernel::Sched`). They differ only while the task holds a mutex that a higher-priority task waits for.
 - `lock()` on a free mutex records the owner and returns. On a held one, it lends the caller's
   priority to the owner (`lend`), and on down the chain: if the owner is itself waiting for another
   mutex, that mutex's owner is raised too. The walk stops at the first owner that is already high
@@ -499,6 +522,115 @@ and that `low` reports running at priority 3 under the mutex and 1 under the sem
 `la.py analyze --inversion` gives the analyser's view of every round. CI builds the inversion
 firmware on every push, and `hil.yml` runs it on the board before the demo.
 
+## The bench reset bug
+
+From the priority-inheritance commit on, the `bench` build restarted after almost every report:
+the banner, a "yield round trip" line, then a fresh banner, sometimes garbled ("0 tasks, 161 ms
+slices, UART 16842751 baud"). The new semaphore/mutex line rarely got out. The demo and the
+inversion build ran fine, and hil's bench check passed, because the round-trip lines kept coming.
+
+**Finding it.** Three tools, each built for this hunt:
+
+- A loop that flashes an image, reads the serial port for a few seconds and counts the banners
+  after the first: each one is a restart.
+- A crash catcher: a strong `__init` replaces the C runtime's weak one, so the reset vector lands
+  in our code first. A real reset stops Timer1, so if it is still running, the CPU got to address 0
+  some other way. Then the catcher raises D27 for the analyser and dumps the registers, SP, MCUSR
+  and all of RAM over the still-configured UART before starting normally.
+- Markers: D27 pulses at chosen points of the switch path, on the analyser next to the tick (D11)
+  and the task ID (D23–D25).
+
+Every dump told the same story. The tick had preempted `pinger` right after a semaphore give's
+`out SREG` turned interrupts back on, so the saved PC was the `cli` that opens the next critical
+section. When `ponger` yielded back, `yield_now`'s `ret` returned into the tick handler's `reti`
+(`call preempt; reti`, FreeRTOS's AVR arrangement), the `reti` returned to that `cli`, and the CPU
+went off the rails with interrupts on and ended up at the reset vector. Every such resume crashed,
+about one a second.
+
+**Not a race.** Nothing in the code treats that resume differently from any other, so the
+experiments went after the chip:
+
+- With the CPU clock halved (CLKPR /2, 8 MHz, every instruction the same), the same firmware
+  survived all 52 such resumes in a capture.
+- At 16 MHz, a `sei` in that slot crashed too; a `nop` or a `jmp` there survived.
+- 3 extra cycles anywhere in the last ~15 before the `reti` made it survive; 3 or 6 extra cycles
+  earlier in the path didn't.
+- VCC was 5.2 V, measured against the chip's bandgap reference.
+
+So this ATmega2560 at 16 MHz has no margin for one instruction sequence: a context restore, `ret`
+into `reti`, into an instruction that writes the I flag. What goes wrong inside the chip is more
+than the pins can show, and the fix is to never run that sequence.
+
+**The fix.** `__vector_17` is now `sbi` (awake pin), save the frame, `call on_tick`, restore the
+frame, `ret`. The CPU clears I when it enters a handler, so the saved SREG has I clear; `on_tick`
+sets it in the saved copy (the task had interrupts on, or the tick couldn't have fired), and
+restoring SREG gives them back. Tick frames and yield frames now have the same layout and the same
+exit, and the tick never resumes a task through a `reti`. With a marker on exactly that resume: 193
+of them in 24 s and no restarts in 3 × 14 s. The handler is one call level shorter too:
+`bench-preempt` tick → next task running went from 29.33 to 29.0 µs, and the ISR toggles D22 9.0 µs
+after the edge.
+
+One instance of the shape remains: an interrupt handler that wakes a higher-priority task calls
+`yield_now` inside the handler (`wake_from_isr`), and the interrupted task later resumes through
+the rest of the handler and its compiler-generated `reti`. Only the demo's UART does that, with the
+handler's epilogue between the switch and the `reti`.
+
+**Catching it next time.** Every hil mode now checks that the board booted exactly once. Run
+against the buggy bench image, it fails on that check alone: every number on the serial port was
+still inside its gate.
+
+## The kernel crate
+
+The scheduler's decisions are plain code over plain data: which task runs next, the sleeper list,
+wait channels, semaphore counts, and mutex ownership with priority inheritance. They now live in
+their own crate, `kernel/` (`mega-rtos-kernel`, `no_std`), as a `Sched<N>`. `src/sched.rs` keeps
+one in a static and does the mechanism: critical sections, stacks, registers, the tick, switching.
+Nothing in `kernel/` touches the hardware, so it builds for the PC too, and its 20 unit tests run
+there in milliseconds:
+
+- `pick`: the highest Ready priority wins, idle when nothing else is Ready, equal priorities take
+  turns with the current task last, and the boot context starts the scan at task 0.
+- Sleepers: sorted by deadline, equal deadlines in arrival order; only a new head moves
+  `next_wake`; `wake_due` pops only the due tasks and says whether one outranks the running task.
+- Wait channels: `wake` readies only the tasks blocked on that channel.
+- Mutexes: an uncontended lock and unlock touch only the mutex; a waiter lends its priority and
+  the lock is handed straight to it, highest waiter first and the lowest id among equals; the boost
+  follows a chain of owners, stops at an owner already high enough and ends around a deadlock
+  cycle; unlocking keeps the boost owed to waiters on other mutexes; relocking a held mutex and
+  unlocking someone else's are caught.
+
+Breaking `pick`'s order or the priority lending on purpose makes them fail.
+
+```bash
+# On the PC; CI runs the same with --target x86_64-unknown-linux-gnu
+cargo test --manifest-path kernel/Cargo.toml --target x86_64-pc-windows-gnu -Zbuild-std=std
+```
+
+Use your own host triple (`rustc -vV` prints it as `host:`). The repo's `.cargo/config.toml` builds
+for the AVR with `build-std = ["core"]`; `-Zbuild-std=std` on the command line overrides that, so
+the first run compiles std from source (about 40 s). The AVR-only `rustflags` moved under
+`[target.avr-none]` so they don't reach the PC build, and the firmware images stayed byte-identical.
+
+**What it cost.** On the board, against the separate statics it replaced:
+
+| `bench`, cycles | separate statics | `Sched`, `usize` indices in `pick` | `Sched`, **`u8` indices** |
+|---|---|---|---|
+| yield round trip, min | 674 | 715 | **664** |
+| yield round trip, avg | 687–688 | – | 677–679 |
+| slowest round (a tick lands in it) | 960 | 1 001 | **950** |
+| semaphore take + give | 106 | 109 | 109 |
+| mutex lock + unlock | 75 | 74 | 74 |
+| `bench-detail`: `next_task` / `pick` (with the timer stamps) | 165 / 90 | – | 168 / 93 |
+
+With all the state in one struct, LLVM walked `pick`'s arrays with a pointer and kept a 16-bit
+index beside it for the result, so `next_task` saved and restored four more registers on every
+switch. Byte-wide indices (`N` ≤ 255, checked at compile time) fit the loop into call-clobbered
+registers, and `next_task` now saves none, two fewer than with the separate statics. M6 found the
+opposite (`u8` made `pick` worse), so the lesson stands: check the disassembly. `bench-detail`'s
+stamps change the code around them, which is why it shows `pick` 3 cycles slower while the plain
+build's round trip got 10 faster. `bench-preempt`: tick → next task running 28.92 µs (29.0
+before). The demo passes all its hil checks.
+
 ## Measuring (M6) and testing (M7)
 
 | Analyser channel (silkscreen) | Mega pin | Signal |
@@ -542,6 +674,8 @@ python tools/la.py analyze --inversion target/la/inversion.vcd
 
 # Offline tests for the tools (also run in CI)
 python -m unittest discover -s tools -p "test_*.py"
+# The kernel crate's unit tests, on the PC (also run in CI; see "The kernel crate")
+cargo test --manifest-path kernel/Cargo.toml --target x86_64-pc-windows-gnu -Zbuild-std=std
 ```
 
 Both tools refuse to run (exit 3) while `campaign.py` or `sigrok-cli` from the PREEMPT_RT study is
