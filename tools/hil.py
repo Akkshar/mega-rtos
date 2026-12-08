@@ -7,6 +7,8 @@
 
 Prints a JSON summary of the parsed metrics and exits 0 if every check passes,
 1 if one fails, 2 if flashing or the serial port failed, 3 if guard.py refused.
+Besides correctness, the checks include performance gates (GATES in hil.py): a run that
+comes out slower than the board measures now, by more than a small margin, fails.
 The line formats come from src/demo.rs, src/bench.rs and src/inversion.rs.
 """
 
@@ -24,6 +26,34 @@ import guard
 
 STACK_SIZE = 320  # sched.rs
 STACK_HEADROOM = 32  # bytes that must stay unused on every task stack
+
+# Performance gates: each is what the board measures now plus a small margin, so a run
+# that crosses one means the code got slower. The cycle counts come from Timer3 and are
+# the same on every run, so the margins can be tight. A change that is meant to move a
+# number updates its gate in the same commit. Override one with --gate NAME=VALUE.
+GATES = {
+    # bench: yield_now() round trip between two tasks. 674 now; 802 before the range
+    # loops in pick(), 1 464 before the `% TASKS` fix.
+    "round_trip_min_cycles": 720,
+    # bench: the slowest round in a report, the one the tick interrupt lands in. 964 now.
+    "round_trip_max_cycles": 1050,
+    # bench: uncontended semaphore take + give, 106 now.
+    "semaphore_cycles": 120,
+    # bench: uncontended mutex lock + unlock, 75 now; 154 without the waiter count's fast path.
+    "mutex_cycles": 90,
+    # demo: consumer's worst wake-up after the producer's give, 96 us now.
+    "wake_latency_us": 150,
+    # demo: CPU busy in the busiest second after start-up, 1.07 % now.
+    "busy_pct": 2.0,
+    # demo: tick interrupts per second, 16 now (22 in the second the shell prints `top`);
+    # 1 000 before tickless idle.
+    "ticks_per_s": 30,
+    # inversion: high's wait for the mutex, 2 176 us now (low's last 2 ms of work).
+    "mutex_wait_us": 2300,
+    # inversion: high's wait for the semaphore must still show the inversion (22 652 us
+    # now, medium's 20 ms inside it). A lower bound: this one checks the scenario.
+    "semaphore_wait_us_min": 15000,
+}
 
 TASK_NAMES = ["idle", "report", "blink", "consumer", "producer", "shell"]
 REPORT = re.compile(
@@ -112,7 +142,8 @@ def parse_top(lines):
     return None
 
 
-def check_demo(lines, max_latency_us, max_busy, max_ticks=100):
+def check_demo(lines, gates=GATES):
+    max_latency_us, max_busy, max_ticks = gates["wake_latency_us"], gates["busy_pct"], gates["ticks_per_s"]
     reports = [m for m in map(REPORT.search, lines) if m]
     events = [m for m in map(EVENT.search, lines) if m]
     top = parse_top(lines)
@@ -144,7 +175,7 @@ def check_demo(lines, max_latency_us, max_busy, max_ticks=100):
         and metrics["wake_latency_us_worst"] <= max_latency_us,
         # Tickless idle: the tick only interrupts while tasks run or one is due, not
         # 1000 times a second.
-        f"tickless: ticks/s <= {max_ticks}": bool(metrics["ticks_per_s"])
+        f"ticks/s <= {max_ticks}": bool(metrics["ticks_per_s"])
         and max(metrics["ticks_per_s"]) <= max_ticks,
         # The shell answered `t` (sent by `capture`) with every task.
         "top lists every task": bool(top) and sorted(top["rows"]) == sorted(TASK_NAMES),
@@ -155,24 +186,33 @@ def check_demo(lines, max_latency_us, max_busy, max_ticks=100):
     return metrics, checks
 
 
-def check_bench(lines, max_round_trip):
+def check_bench(lines, gates=GATES):
     rows = [m for m in map(BENCH.search, lines) if m]
     locks = [m for m in map(LOCKS.search, lines) if m]
-    mins = [int(m[1]) for m in rows]
+    mins, maxes = [int(m[1]) for m in rows], [int(m[3]) for m in rows]
+    sems, mutexes = [int(m[1]) for m in locks], [int(m[2]) for m in locks]
     metrics = {
         "rounds_reported": len(rows),
-        "round_trip_cycles_min": min(mins) if mins else None,
+        "round_trip_cycles_min": min(mins, default=None),
+        # One value per report line: the average and the slowest round of that line.
         "round_trip_cycles_avg": [int(m[2]) for m in rows],
-        "round_trip_cycles_max": [int(m[3]) for m in rows],
+        "round_trip_cycles_max": maxes,
         "per_switch_us_min": round(min(mins) / 2 / 16, 2) if mins else None,
-        # Uncontended lock costs, when the build prints them (plain `bench` only).
-        "semaphore_take_give_cycles_min": min((int(m[1]) for m in locks), default=None),
-        "mutex_lock_unlock_cycles_min": min((int(m[2]) for m in locks), default=None),
+        "semaphore_take_give_cycles_min": min(sems, default=None),
+        "mutex_lock_unlock_cycles_min": min(mutexes, default=None),
     }
+    g = gates
     checks = {
         "banner": any("mega-rtos bench" in l for l in lines),
         "at least 2 bench lines": len(rows) >= 2,
-        f"round trip min <= {max_round_trip} cycles": bool(mins) and min(mins) <= max_round_trip,
+        f"round trip min <= {g['round_trip_min_cycles']} cycles": bool(mins)
+        and min(mins) <= g["round_trip_min_cycles"],
+        f"slowest round <= {g['round_trip_max_cycles']} cycles": bool(maxes)
+        and max(maxes) <= g["round_trip_max_cycles"],
+        f"semaphore take+give <= {g['semaphore_cycles']} cycles": bool(sems)
+        and min(sems) <= g["semaphore_cycles"],
+        f"mutex lock+unlock <= {g['mutex_cycles']} cycles": bool(mutexes)
+        and min(mutexes) <= g["mutex_cycles"],
     }
     return metrics, checks
 
@@ -183,10 +223,11 @@ def check_preempt(lines):
     return {}, {"banner": any("mega-rtos bench-preempt" in l for l in lines)}
 
 
-def check_inversion(lines, max_mutex_wait_us, min_semaphore_wait_us):
+def check_inversion(lines, gates=GATES):
     """The inversion build alternates a semaphore and a mutex as the lock between low,
     medium and high (src/inversion.rs). With the semaphore, medium's 20 ms run lands in
     high's wait; with the mutex, low inherits high's priority and the wait is about 2 ms."""
+    max_mutex_wait_us, min_semaphore_wait_us = gates["mutex_wait_us"], gates["semaphore_wait_us_min"]
     rows = [m for m in map(INVERSION.search, lines) if m]
     metrics = {
         "lines": len(rows),
@@ -218,15 +259,18 @@ def main():
     ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion"], required=True)
     ap.add_argument("--seconds", type=float, default=6)
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
-    ap.add_argument("--max-latency-us", type=int, default=1000)
-    ap.add_argument("--max-busy", type=float, default=20.0)
-    ap.add_argument("--max-ticks", type=int, default=100, help="demo: tick interrupts per second")
-    ap.add_argument("--max-round-trip", type=int, default=2000)
-    ap.add_argument("--max-mutex-wait-us", type=int, default=3000, help="inversion: high's wait under the mutex")
-    ap.add_argument("--min-semaphore-wait-us", type=int, default=15000, help="inversion: high's wait under the semaphore")
+    ap.add_argument("--gate", action="append", default=[], metavar="NAME=VALUE",
+                    help=f"override a performance gate (repeatable): {', '.join(GATES)}")
     ap.add_argument("--log", help="also write the raw serial lines here")
     ap.add_argument("--force", action="store_true", help="skip the PREEMPT_RT busy check")
     args = ap.parse_args()
+    gates = dict(GATES)
+    for item in args.gate:
+        name, _, value = item.partition("=")
+        try:
+            gates[name] = type(GATES[name])(value)
+        except (KeyError, ValueError):
+            ap.error(f"--gate {item}: expected NAME=VALUE with NAME one of {', '.join(GATES)}")
 
     guard.check(args.force)
     if not args.no_flash:
@@ -236,11 +280,11 @@ def main():
         Path(args.log).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if args.mode == "demo":
-        metrics, checks = check_demo(lines, args.max_latency_us, args.max_busy, args.max_ticks)
+        metrics, checks = check_demo(lines, gates)
     elif args.mode == "bench":
-        metrics, checks = check_bench(lines, args.max_round_trip)
+        metrics, checks = check_bench(lines, gates)
     elif args.mode == "inversion":
-        metrics, checks = check_inversion(lines, args.max_mutex_wait_us, args.min_semaphore_wait_us)
+        metrics, checks = check_inversion(lines, gates)
     else:
         metrics, checks = check_preempt(lines)
 

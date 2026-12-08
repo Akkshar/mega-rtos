@@ -30,8 +30,9 @@ t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65
 
 BENCH_LOG = """\
 mega-rtos bench: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-bench: yield round trip min 412 avg 455 max 1830 cycles over 1000 rounds (timer read 14 cycles)
-bench: yield round trip min 410 avg 452 max 1824 cycles over 1000 rounds (timer read 14 cycles)
+bench: yield round trip min 676 avg 690 max 966 cycles over 1000 rounds (timer read 14 cycles)
+bench: uncontended semaphore take+give min 106, mutex lock+unlock min 75 cycles over 1000 rounds
+bench: yield round trip min 674 avg 688 max 964 cycles over 1000 rounds (timer read 14 cycles)
 """
 
 INVERSION_LOG = """\
@@ -124,7 +125,7 @@ def synthetic_inversion_vcd(path: Path):
 
 class TestHilParsers(unittest.TestCase):
     def test_demo(self):
-        metrics, checks = hil.check_demo(DEMO_LOG.splitlines(), max_latency_us=1000, max_busy=20)
+        metrics, checks = hil.check_demo(DEMO_LOG.splitlines())
         self.assertEqual(metrics["reports"], 3)
         self.assertEqual(metrics["busy_pct_max"], 0.43)  # the start-up second is skipped
         self.assertEqual(metrics["stack_used"]["report"], 121)
@@ -140,38 +141,60 @@ class TestHilParsers(unittest.TestCase):
 
     def test_demo_fails_without_tickless(self):
         log = DEMO_LOG.replace("ticks/s=16", "ticks/s=1000")
-        _, checks = hil.check_demo(log.splitlines(), max_latency_us=1000, max_busy=20)
-        self.assertFalse(checks["tickless: ticks/s <= 100"])
+        _, checks = hil.check_demo(log.splitlines())
+        self.assertFalse(checks["ticks/s <= 30"])
 
     def test_demo_top_checks(self):
         no_top = [l for l in DEMO_LOG.splitlines() if not l.startswith((" id", "  0", "  1", "  2", "  3", "  4", "  5", "top"))]
-        _, checks = hil.check_demo(no_top, max_latency_us=1000, max_busy=20)
+        _, checks = hil.check_demo(no_top)
         self.assertFalse(checks["top lists every task"])
         # A task missing from the run-time accounting would leave the shares short of 100 %.
         log = DEMO_LOG.replace("99.53", "97.53")
-        _, checks = hil.check_demo(log.splitlines(), max_latency_us=1000, max_busy=20)
+        _, checks = hil.check_demo(log.splitlines())
         self.assertTrue(checks["top lists every task"])
         self.assertFalse(checks["top CPU adds up to 100 +- 1 %"])
 
     def test_demo_fails_on_deep_stack(self):
         log = DEMO_LOG.replace("report 121", "report 300")
-        _, checks = hil.check_demo(log.splitlines(), max_latency_us=1000, max_busy=20)
+        _, checks = hil.check_demo(log.splitlines())
         self.assertFalse(checks["stack headroom >= 32 B"])
 
     def test_bench(self):
-        metrics, checks = hil.check_bench(BENCH_LOG.splitlines(), max_round_trip=2000)
-        self.assertEqual(metrics["round_trip_cycles_min"], 410)
-        self.assertEqual(metrics["per_switch_us_min"], 12.81)
+        metrics, checks = hil.check_bench(BENCH_LOG.splitlines())
+        self.assertEqual(metrics["round_trip_cycles_min"], 674)
+        self.assertEqual(metrics["round_trip_cycles_max"], [966, 964])
+        self.assertEqual(metrics["per_switch_us_min"], 21.06)
+        self.assertEqual(metrics["semaphore_take_give_cycles_min"], 106)
+        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 75)
         self.assertTrue(all(checks.values()), checks)
 
-    def test_bench_lock_costs(self):
-        log = BENCH_LOG + "bench: uncontended semaphore take+give min 120, mutex lock+unlock min 130 cycles over 1000 rounds\n"
-        metrics, _ = hil.check_bench(log.splitlines(), max_round_trip=2000)
-        self.assertEqual(metrics["semaphore_take_give_cycles_min"], 120)
-        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 130)
+    def test_bench_needs_the_lock_line(self):
+        log = [l for l in BENCH_LOG.splitlines() if "uncontended" not in l]
+        _, checks = hil.check_bench(log)
+        self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])
+        self.assertFalse(checks["semaphore take+give <= 120 cycles"])
+
+    def test_gates_catch_the_earlier_slow_versions(self):
+        # Each of these is a number the board really printed before a fix.
+        log = BENCH_LOG.replace("min 674 avg 688", "min 802 avg 823").replace("min 676 avg 690", "min 804 avg 825")
+        _, checks = hil.check_bench(log.splitlines())
+        self.assertFalse(checks["round trip min <= 720 cycles"])  # before the range loops in pick()
+        _, checks = hil.check_bench(BENCH_LOG.replace("max 964", "max 1184").splitlines())
+        self.assertFalse(checks["slowest round <= 1050 cycles"])  # M6, before tickless idle
+        _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 75", "lock+unlock min 154").splitlines())
+        self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])  # before the waiter count
+        _, checks = hil.check_demo(DEMO_LOG.replace("worst 52 us", "worst 156 us").splitlines())
+        self.assertFalse(checks["worst wake latency <= 150 us"])  # before the `% TASKS` fix
+        _, checks = hil.check_demo(DEMO_LOG.replace("busy 0.43%", "busy 2.50%").splitlines())
+        self.assertFalse(checks["busy <= 2.0%"])  # M6, with the 1 ms tick and the blocking UART
+
+    def test_gate_override(self):
+        gates = dict(hil.GATES, mutex_cycles=70)
+        _, checks = hil.check_bench(BENCH_LOG.splitlines(), gates)
+        self.assertFalse(checks["mutex lock+unlock <= 70 cycles"])
 
     def test_inversion(self):
-        metrics, checks = hil.check_inversion(INVERSION_LOG.splitlines(), max_mutex_wait_us=3000, min_semaphore_wait_us=15000)
+        metrics, checks = hil.check_inversion(INVERSION_LOG.splitlines())
         self.assertEqual(metrics["semaphore_wait_us"], [22648, 22656])
         self.assertEqual(metrics["mutex_wait_us"], [2172, 2180])
         self.assertTrue(all(checks.values()), checks)
@@ -179,8 +202,8 @@ class TestHilParsers(unittest.TestCase):
     def test_inversion_fails_without_inheritance(self):
         # A mutex that didn't lend its priority would wait as long as the semaphore.
         log = INVERSION_LOG.replace("mutex wait 2172-2180 us (low at prio 3)", "mutex wait 22650-22650 us (low at prio 1)")
-        _, checks = hil.check_inversion(log.splitlines(), max_mutex_wait_us=3000, min_semaphore_wait_us=15000)
-        self.assertFalse(checks["mutex: high waits <= 3000 us"])
+        _, checks = hil.check_inversion(log.splitlines())
+        self.assertFalse(checks["mutex: high waits <= 2300 us"])
         self.assertFalse(checks["low runs at 3 under the mutex, at 1 under the semaphore"])
         self.assertTrue(checks["semaphore: high waits >= 15000 us (inversion)"])
 
