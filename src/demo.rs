@@ -166,8 +166,14 @@ extern "C" fn report() -> ! {
 extern "C" fn shell() -> ! {
     let mut last_t = tick::now();
     let mut last_cpu = sched::cpu_counts();
+    let mut worst = 0;
     loop {
-        match uart::read_byte() {
+        let key = uart::read_byte();
+        // From the receive interrupt that woke us to here: the interrupt only asks for
+        // the switch (INT6), so if that ever stopped working this would jump to the next
+        // tick that happens to switch, up to 100 ms later. None if the key was waiting.
+        let woke = uart::take_rx_wake().map(tick::elapsed_us);
+        match key {
             b't' => {
                 let t = tick::now();
                 let cpu = sched::cpu_counts();
@@ -175,6 +181,13 @@ extern "C" fn shell() -> ! {
                 with_serial(|s| top(s, t, ms, &cpu, &last_cpu));
                 last_t = t;
                 last_cpu = cpu;
+                if let Some(us) = woke {
+                    worst = worst.max(us);
+                    with_serial(|s| {
+                        uwriteln!(s, "key: shell ran {} us after the receive interrupt (worst {} us)", us, worst)
+                            .unwrap_infallible()
+                    });
+                }
             }
             b'\r' | b'\n' => {}
             _ => with_serial(|s| uwriteln!(s, "keys: t = top, h = help").unwrap_infallible()),

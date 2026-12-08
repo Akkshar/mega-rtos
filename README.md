@@ -209,7 +209,7 @@ Each milestone ends with a number you measured, not just "it works".
   |---|---|---|
   | bench | round trip min ≤ 600 cycles, slowest round ≤ 920, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90 | 560, 850, 49, 74 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex | 22 648, 2 180 |
-  | demo | busy ≤ 2 %, worst wake after a give ≤ 150 µs, ≤ 30 ticks/s | 1.1 %, 100 µs, 22 |
+  | demo | busy ≤ 2 %, worst wake after a give ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.1 %, 92 µs, 22, 64 µs |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
   the run. A change that is meant to move a number updates its gate in the same commit, and
@@ -358,7 +358,15 @@ the awake pin before INT6 got in, so the woken task could run without 1 ms ticks
 `SWITCH_REQUESTED` flag now marks a pending request: idle checks it after its `cli` and lets INT6
 in first, every switch decision clears it (so a request that was overtaken doesn't rotate the CPU
 to an equal-priority task), and INT6 raises the awake pin itself. That costs about 1 µs: receive
-interrupt → `shell` chosen 54.25 µs. (PE7 and
+interrupt → `shell` chosen 54.25 µs.
+
+The same review pointed out that no hil check would notice if the switch request stopped working:
+the shell would still answer, just at the next tick that switches. So the receive interrupt now
+stamps the time when it wakes a waiting reader, and the shell prints how long it took to run after
+the `t` that hil sends: 64 µs every time (to `shell`'s own code, so 10 µs more than the analyser's
+"chosen"). hil gates it at 100 µs. A test build whose request does nothing printed 91 388 µs and
+failed that check, and the producer → consumer wake gate with it, because the consumer's prints
+wait on the transmit interrupt's wake-ups. (PE7 and
 INT7 would work too, but the CKOUT fuse can turn PE7 into a clock output.)
 
 | Demo, same commit, with and without the switch request | `yield_now` in the handler | INT6 |

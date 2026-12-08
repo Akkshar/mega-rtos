@@ -46,6 +46,10 @@ GATES = {
     "mutex_cycles": 90,
     # demo: consumer's worst wake-up after the producer's give, 92 us now.
     "wake_latency_us": 150,
+    # demo: the receive interrupt that `t` raises -> the shell running, 64 us now. The
+    # interrupt asks for the switch through INT6; without it the shell would wait for
+    # the next tick that switches, milliseconds later.
+    "key_latency_us": 100,
     # demo: CPU busy in the busiest second after start-up, 1.07 % now.
     "busy_pct": 2.0,
     # demo: tick interrupts per second, 16 now (22 in the second the shell prints `top`);
@@ -71,6 +75,7 @@ REPORT = re.compile(
 )
 TOP = re.compile(r"top: t=(\d+) ms, CPU over the last (\d+) ms")
 TOP_ROW = re.compile(r"^\s+(\d) (\w+)\s+(\d+) (\w+)\s+(\d+)\.(\d\d)\s+(\d+) B$")
+KEY = re.compile(r"key: shell ran (\d+) us after the receive interrupt")
 EVENT = re.compile(r"event (\d+): woke (\d+) us after give \(worst (\d+) us\)")
 BENCH = re.compile(r"bench: yield round trip min (\d+) avg (\d+) max (\d+) cycles")
 LOCKS = re.compile(r"bench: uncontended semaphore take\+give min (\d+), mutex lock\+unlock min (\d+) cycles")
@@ -180,6 +185,7 @@ def check_demo(lines, gates=GATES):
         "top": top,
         "wake_latency_us_last": int(events[-1].group(2)) if events else None,
         "wake_latency_us_worst": int(events[-1].group(3)) if events else None,
+        "key_latency_us": [int(m[1]) for m in map(KEY.search, lines) if m],
     }
     checks = {
         **booted(lines, "M5 demo"),
@@ -199,6 +205,8 @@ def check_demo(lines, gates=GATES):
         # Every 4 µs is charged to some task, so the shares add up to 100 %.
         "top CPU adds up to 100 +- 1 %": bool(top) and bool(top["rows"])
         and abs(sum(r["cpu_pct"] for r in top["rows"].values()) - 100) <= 1,
+        f"key wake latency <= {gates['key_latency_us']} us": bool(metrics["key_latency_us"])
+        and max(metrics["key_latency_us"]) <= gates["key_latency_us"],
     }
     return metrics, checks
 

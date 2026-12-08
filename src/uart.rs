@@ -126,6 +126,9 @@ static mut RX_HEAD: u8 = 0;
 static mut RX_TAIL: u8 = 0;
 #[cfg(not(feature = "bench"))]
 static mut RX_WAITING: bool = false;
+/// When `on_rx` last woke a reader blocked in `read_byte` (see `take_rx_wake`).
+#[cfg(not(feature = "bench"))]
+static mut RX_WOKE_AT: Option<crate::tick::Stamp> = None;
 /// UART interrupts so far (wraps), for the demo's report.
 #[cfg(not(feature = "bench"))]
 static mut INTERRUPTS: u16 = 0;
@@ -155,6 +158,14 @@ pub fn read_byte() -> u8 {
         RX_TAIL = RX_TAIL.wrapping_add(1);
         byte
     })
+}
+
+/// When the receive interrupt last woke a reader blocked in `read_byte`, once: the next
+/// call returns None until it wakes one again. The demo's shell uses it to time its own
+/// wake-up, which hil.py checks (the switch goes through INT6, see sched.rs).
+#[cfg(not(feature = "bench"))]
+pub fn take_rx_wake() -> Option<crate::tick::Stamp> {
+    interrupt::free(|_| unsafe { (*(&raw mut RX_WOKE_AT)).take() })
 }
 
 /// UART interrupts so far, wrapping at 65 536.
@@ -192,6 +203,7 @@ extern "avr-interrupt" fn on_rx() {
         }
         if RX_WAITING {
             RX_WAITING = false;
+            RX_WOKE_AT = Some(crate::tick::stamp());
             sched::wake_from_isr(chan(&raw const RX));
         }
     }

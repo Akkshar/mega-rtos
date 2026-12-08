@@ -24,6 +24,7 @@ top: t=2035 ms, CPU over the last 2034 ms
   3 consumer  2 blocked       0.12  115 B
   4 producer  3 sleeping      0.05   80 B
   5 shell     2 running       0.00  219 B
+key: shell ran 64 us after the receive interrupt (worst 64 us)
   event 20: woke 40 us after give (worst 52 us)
 t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 219 B
 """
@@ -153,6 +154,17 @@ class TestHilParsers(unittest.TestCase):
         _, checks = hil.check_demo(log.splitlines())
         self.assertTrue(checks["top lists every task"])
         self.assertFalse(checks["top CPU adds up to 100 +- 1 %"])
+
+    def test_demo_key_latency(self):
+        metrics, _ = hil.check_demo(DEMO_LOG.splitlines())
+        self.assertEqual(metrics["key_latency_us"], [64])
+        # What a demo whose switch request does nothing printed: the shell waited for
+        # the next tick that switches.
+        log = DEMO_LOG.replace("ran 64 us", "ran 91388 us")
+        _, checks = hil.check_demo(log.splitlines())
+        self.assertFalse(checks["key wake latency <= 100 us"])
+        _, checks = hil.check_demo([l for l in DEMO_LOG.splitlines() if not l.startswith("key:")])
+        self.assertFalse(checks["key wake latency <= 100 us"])
 
     def test_demo_fails_on_deep_stack(self):
         log = DEMO_LOG.replace("report 121", "report 300")
