@@ -9,15 +9,19 @@
 //! FreeRTOS sends the daemon commands through a queue. Here `start` and `stop` change
 //! the table themselves, with interrupts off, and notify the daemon (bit `WAKE`) so it
 //! works out again how long it may sleep. A notification that comes while the daemon is
-//! still busy stays set, so the daemon sees it before it sleeps.
+//! still busy stays set, so the daemon sees it before it sleeps. Interrupt handlers do
+//! the same with `start_from_isr` and `stop_from_isr` (FreeRTOS's `xTimerStartFromISR`
+//! and `xTimerStopFromISR`).
 
 use crate::sched::{self, TASKS};
 use crate::tick;
 use avr_device::interrupt;
 use kernel::{Due, Timers};
 
-/// How many timers an image can have. Each costs 9 bytes of table plus its callback.
-pub const MAX: usize = 4;
+/// How many timers an image can have. Each costs 9 bytes of table plus its callback,
+/// and the daemon's scan grows with it, so only the prims image, which tests six, has
+/// more than the demo's four.
+pub const MAX: usize = if cfg!(feature = "prims") { 6 } else { 4 };
 /// The daemon's notification bit.
 const WAKE: u32 = 1;
 
@@ -67,6 +71,43 @@ impl Timer {
     pub fn active(&self) -> bool {
         // SAFETY: as in `start_at`.
         interrupt::free(|_| unsafe { (*&raw const TABLE).active[self.id] })
+    }
+
+    /// For interrupt handlers (interrupts are off): `start`. If that wakes the daemon and
+    /// it outranks the interrupted task, the switch is requested for when the handler
+    /// returns, as for every `_from_isr` call.
+    pub unsafe fn start_from_isr(&self, after: u32, period: u32) {
+        unsafe { start_from_isr(self.id, self.callback, after, period) }
+    }
+
+    /// For interrupt handlers (interrupts are off): `stop`. Like `stop`, it doesn't wake
+    /// the daemon.
+    #[inline(always)]
+    pub unsafe fn stop_from_isr(&self) {
+        // SAFETY: interrupts are off; only this module touches TABLE.
+        unsafe { (*&raw mut TABLE).stop(self.id) }
+    }
+}
+
+/// `Timer::start_from_isr`, out of line like the other `_from_isr` calls.
+///
+/// A handler can't take `now()` as it is. If it woke the CPU from idle in a stretched
+/// tick period (tickless idle), `now()` is still the tick the stretch began on, up to
+/// 255 ms ago, and a timer started from it would expire early, or at once. So it ends the
+/// stretch first (`tick::cut_stretch`, which credits the whole milliseconds that have
+/// passed), as the handlers that wake a task do.
+#[cfg_attr(not(feature = "prims"), allow(dead_code))]
+#[inline(never)]
+unsafe fn start_from_isr(id: usize, callback: fn(), after: u32, period: u32) {
+    tick::cut_stretch();
+    let at = tick::now().wrapping_add(after);
+    // SAFETY: interrupts are off; only this module touches TABLE, CALLBACKS and DAEMON.
+    unsafe {
+        CALLBACKS[id] = callback;
+        (*&raw mut TABLE).start(id, at, period);
+        if DAEMON < TASKS {
+            sched::notify_from_isr(DAEMON, WAKE);
+        }
     }
 }
 

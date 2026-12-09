@@ -10,6 +10,8 @@
 //! | 3  | a      | 3    | waits on its notifications, SEMAPHORE, then GROUP      |
 //! | 4  | timers | 4    | the timer daemon, above everything so it is late only  |
 //! |    |        |      | by the kernel's own work                               |
+//! | 5  | c      | 3    | waits on ISR_SEM, then for EV_S in ISR_GROUP (clears)  |
+//! | 6  | d      | 2    | waits for EV_S in ISR_GROUP (clears)                   |
 //!
 //! Each round, `driver`:
 //!
@@ -30,8 +32,17 @@
 //!   interrupt at set points inside it (`edge_wakes`), 124 times, then checks `now()`
 //!   against Timer3 for 2.5 ms. Timer3 counts the same 4 µs steps as Timer1 (they share a
 //!   prescaler) but knows nothing of ticks, so it is the reference `now()` must match.
+//! - lets idle stretch the period again and has Timer3's compare C interrupt, half-way
+//!   through a millisecond, stop a running one-shot (it must never run), give ISR_SEM
+//!   (`c` must run, at once), set EV_S (`c` and then `d` must run, both with the bit,
+//!   which their clear-on-exit then clears) and start a 5 ms one-shot (it must run 4-5 ms
+//!   after the interrupt: not early, though `now()` is stale in a stretch). The handler
+//!   notes `now()` first, which must be exactly as stale as the interrupt is late into
+//!   the stretch: otherwise something ended the stretch early and the checks above
+//!   couldn't see a missing cut. `c`, `d` and the timer read Timer3 when they run, so
+//!   the latency is counted from the interrupt itself.
 //!
-//! and prints four lines, parsed by `tools/hil.py`; keep them in sync. The 300-odd
+//! and prints five lines, parsed by `tools/hil.py`; keep them in sync. The 700-odd
 //! bytes also overfill the UART's 128-byte buffer, so `driver` waits for room through
 //! the transmit interrupt's `notify_from_isr` every round.
 
@@ -47,6 +58,9 @@ use core::cell::Cell;
 const DRIVER: usize = 1;
 const B: usize = 2;
 const A: usize = 3;
+const DAEMON: usize = 4;
+const C: usize = 5;
+const D: usize = 6;
 
 /// `a`'s notification bits: the one `driver` wakes it with, and one it sends first that
 /// `a` doesn't wait for.
@@ -68,6 +82,15 @@ const MS: u16 = 250;
 /// How long the tick interrupt gets to bring `now()` up to date after a boundary: 25
 /// counts, 100 µs. Before that, `now()` one behind is just the interrupt's latency.
 const GRACE: u16 = 25;
+/// `driver`'s bit for "what the compare C interrupt woke has run" (`fire`).
+const N_DONE: u32 = 1 << 4;
+/// The bit the compare C interrupt sets in ISR_GROUP.
+const EV_S: u32 = 1 << 0;
+/// The one-shot the interrupt starts, and the one it stops before it expires.
+const AFTER_MS: u32 = 5;
+const STOP_MS: u32 = 10;
+/// Microseconds per Timer3 count.
+const US: u32 = 4;
 
 static SEMAPHORE: Semaphore = Semaphore::new(0);
 static GROUP: EventGroup = EventGroup::new();
@@ -116,6 +139,23 @@ static ONCE: Timer = Timer::new(1, || on_one_shot(&ONCE_RUNS, &ONCE_US));
 static NEAR: Timer = Timer::new(2, || on_one_shot(&NEAR_RUNS, &NEAR_US));
 static FAR: Timer = Timer::new(3, || FAR_RUNS.set(FAR_RUNS.get() + 1));
 
+/// What the compare C interrupt gives, sets, starts and stops.
+static ISR_SEM: Semaphore = Semaphore::new(0);
+static ISR_GROUP: EventGroup = EventGroup::new();
+static LATER: Timer = Timer::new(4, || {
+    ran_after_fire(DAEMON, 0);
+    sched::notify(DRIVER, N_DONE);
+});
+static STOPPED: Timer = Timer::new(5, || STOPPED_RUNS.set(STOPPED_RUNS.get() + 1));
+static STOPPED_RUNS: Shared<u8> = Shared::new(0);
+/// Timer3's count when compare C fires, and who ran after it, in order: (task id, Timer3
+/// counts since the interrupt, the bits it got).
+static FIRED_AT: Shared<u16> = Shared::new(0);
+static RAN: Shared<[(u8, u16, u32); 2]> = Shared::new([(0, 0, 0); 2]);
+/// `now()` as the compare C handler found it, before its call: behind the real tick by
+/// however long idle has had the period stretched.
+static NOW_IN_HANDLER: Shared<u32> = Shared::new(0);
+
 /// SAFETY: call once, before interrupts are enabled.
 pub unsafe fn spawn(serial: Uart0) {
     unsafe {
@@ -124,7 +164,9 @@ pub unsafe fn spawn(serial: Uart0) {
         sched::spawn(DRIVER, 1, driver);
         sched::spawn(B, 2, b);
         sched::spawn(A, 3, a);
-        timers::spawn(4, 4);
+        timers::spawn(DAEMON, 4);
+        sched::spawn(C, 3, c);
+        sched::spawn(D, 2, d);
     }
 }
 
@@ -169,6 +211,37 @@ extern "C" fn a() -> ! {
 extern "C" fn b() -> ! {
     loop {
         arrived(B, GROUP.wait(EV_B, 0));
+    }
+}
+
+/// Notes who ran after the compare C interrupt and how long after it, by Timer3.
+fn ran_after_fire(who: usize, bits: u32) {
+    // SAFETY: a read of the counter the run-time clock keeps running.
+    let t3 = interrupt::free(|_| unsafe { TC3::steal() }.tcnt3().read().bits());
+    let since = t3.wrapping_sub(FIRED_AT.get());
+    let mut ran = RAN.get();
+    let i = if ran[0].0 == 0 { 0 } else { 1 };
+    ran[i] = (who as u8, since, bits);
+    RAN.set(ran);
+}
+
+extern "C" fn c() -> ! {
+    loop {
+        ISR_SEM.take();
+        ran_after_fire(C, 0);
+        sched::notify(DRIVER, N_DONE);
+        let bits = ISR_GROUP.wait(EV_S, event::CLEAR);
+        ran_after_fire(C, bits);
+    }
+}
+
+extern "C" fn d() -> ! {
+    loop {
+        // Clears too: if `c` missed the set (a broken give leaves it on ISR_SEM), EV_S
+        // would stay set and this wait would return at once, forever, above `driver`.
+        let bits = ISR_GROUP.wait(EV_S, event::CLEAR);
+        ran_after_fire(D, bits);
+        sched::notify(DRIVER, N_DONE);
     }
 }
 
@@ -250,7 +323,7 @@ fn software_timers() -> (u32, u32, bool, bool, u32, bool, u32) {
     (runs, TICK_LATE_US.get(), stopped, once_ok, ONCE_US.get(), near_ok, NEAR_US.get())
 }
 
-/// Timer3 compare B (vector 34). Like the UART's vectors, it raises the awake pin first;
+/// Timer3 compare B (vector 33). Like the UART's vectors, it raises the awake pin first;
 /// the handler switches itself off (one wake per `edge_wake`), spins EDGE_SPIN short
 /// loops and notifies `driver`, which outranks idle, so `notify_from_isr` cuts the
 /// stretch.
@@ -350,6 +423,126 @@ fn edge_wakes() -> (u8, u8, u8, u32, u16) {
     (tried, woken, off, worst, tick::boundaries_caught().wrapping_sub(caught))
 }
 
+/// Timer3 compare C (vector 34): one `_from_isr` call per interrupt, the one `fire` set
+/// in ACTION. Like the other vectors, it raises the awake pin first.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __vector_34() {
+    core::arch::naked_asm!("sbi 0x02, 4", "jmp {h}", h = sym on_fire);
+}
+
+const GIVE: u8 = 0;
+const SET: u8 = 1;
+const START: u8 = 2;
+const STOP: u8 = 3;
+static mut ACTION: u8 = GIVE;
+
+extern "avr-interrupt" fn on_fire() {
+    unsafe {
+        TC3::steal().timsk3().write(|w| w); // one interrupt per `fire`
+        NOW_IN_HANDLER.set(tick::now());
+        match ACTION {
+            GIVE => ISR_SEM.give_from_isr(),
+            SET => ISR_GROUP.set_from_isr(EV_S),
+            START => LATER.start_from_isr(AFTER_MS, 0),
+            _ => STOPPED.stop_from_isr(),
+        }
+    }
+}
+
+/// Blocks `driver` for up to STRETCH_MS, so idle stretches the period, and has Timer3's
+/// compare C interrupt do `action` `at` counts after the tick the wait began on (for
+/// STOP, after starting STOPPED). True if what the interrupt woke said it had run
+/// (N_DONE) before the timeout; RAN says who ran and when. Also how many ticks `now()`
+/// was behind in the handler: `at`'s whole ms if the period stayed stretched from the
+/// start of the wait until the interrupt, fewer if something ended the stretch first.
+#[inline(never)]
+fn fire(at: u16, action: u8) -> (bool, u32) {
+    // SAFETY: only this image touches Timer3's compare C; the run-time clock just reads
+    // the counter.
+    let tc3 = unsafe { TC3::steal() };
+    sched::notify_wait_timeout(N_DONE, 0); // drop a late N_DONE a broken round left
+    sched::sleep_until(tick::now().wrapping_add(1));
+    if action == STOP {
+        STOPPED.start(STOP_MS, 0);
+    }
+    let (start, start3) = interrupt::free(|_| (tick::stamp(), tc3.tcnt3().read().bits()));
+    let (from, into) = start.tick_after(0);
+    let when = start3.wrapping_add(at - into);
+    let due = from.wrapping_add((at / MS) as u32); // the tick the interrupt comes in
+    RAN.set([(0, 0, 0); 2]);
+    FIRED_AT.set(when);
+    NOW_IN_HANDLER.set(due); // 0 behind if it never fires
+    interrupt::free(|_| {
+        unsafe { ACTION = action };
+        tc3.ocr3c().write(|w| w.set(when));
+        tc3.tifr3().write(|w| w.ocf3c().set_bit()); // a match from before; 1 clears it
+        tc3.timsk3().write(|w| w.ocie3c().set_bit());
+    });
+    let done = sched::notify_wait_until(N_DONE, from.wrapping_add(STRETCH_MS)).is_some();
+    interrupt::free(|_| tc3.timsk3().write(|w| w)); // if it never fired
+    (done, due.wrapping_sub(NOW_IN_HANDLER.get()))
+}
+
+/// What `from_isr` found: who ran after each interrupt, and after how many µs.
+struct FromIsr {
+    /// Ticks `now()` was behind in the give, set, start and stop handlers.
+    stale: [u32; 4],
+    give_ok: bool,
+    give_us: u32,
+    set_ok: bool,
+    set_us: [u32; 2],
+    set_got: bool,
+    set_cleared: bool,
+    start_ok: bool,
+    start_us: u32,
+    stopped_runs: u8,
+}
+
+/// `driver`'s from-an-interrupt part: each interrupt comes half-way through a
+/// millisecond, with idle asleep in a stretched period.
+#[inline(never)]
+fn from_isr() -> FromIsr {
+    let us = |counts: u16| counts as u32 * US;
+    // Stop first. Starting STOPPED makes the daemon plan again, which drops any wake-up
+    // it still had for a timer stopped earlier: `Timer::stop` doesn't wake it. FAR's,
+    // stopped in the timer part with most of its second to go, came due 7 ms into the
+    // start round when that ran third, and ended the stretch half a millisecond before
+    // the interrupt. `now()` was right without `cut_stretch`, so the start check
+    // couldn't tell it was missing.
+    STOPPED_RUNS.set(0);
+    let (_, stop_stale) = fire(5 * MS + MS / 2, STOP); // STOPPED would expire 10 ms in; `fire` waits 20
+    let stopped_runs = STOPPED_RUNS.get();
+
+    let (give_done, give_stale) = fire(3 * MS + MS / 2, GIVE);
+    let r = RAN.get();
+    let (give_ok, give_us) = (give_done && r[0].0 == C as u8 && r[1].0 == 0, us(r[0].1));
+
+    let (set_done, set_stale) = fire(7 * MS + MS / 2, SET);
+    let r = RAN.get();
+    let set_ok = set_done && r[0].0 == C as u8 && r[1].0 == D as u8;
+    let set_got = r[0].2 == EV_S && r[1].2 == EV_S;
+    let set_cleared = ISR_GROUP.bits() == 0;
+
+    // 7.5 ms into the stretch, `now()` is the tick it began on until something cuts it.
+    let (start_done, start_stale) = fire(7 * MS + MS / 2, START);
+    let s = RAN.get();
+    let start_ok = start_done && s[0].0 == DAEMON as u8 && s[1].0 == 0;
+
+    FromIsr {
+        stale: [give_stale, set_stale, start_stale, stop_stale],
+        give_ok,
+        give_us,
+        set_ok,
+        set_us: [us(r[0].1), us(r[1].1)],
+        set_got,
+        set_cleared,
+        start_ok,
+        start_us: us(s[0].1),
+        stopped_runs,
+    }
+}
+
 extern "C" fn driver() -> ! {
     // SAFETY: only this task prints.
     let serial = unsafe { (*&raw mut SERIAL).as_mut() }.unwrap();
@@ -359,6 +552,7 @@ extern "C" fn driver() -> ! {
         let (both, got, cleared, e_timeout) = events();
         let (runs, late, stopped, once, once_us, near, near_us) = software_timers();
         let (tried, woken, off, worst, caught) = edge_wakes();
+        let isr = from_isr();
         ufmt::uwriteln!(
             serial,
             "prims: notify switched at once {}, other bit kept {}, wake {} us (semaphore {} us), {} ms timeout after {} us",
@@ -381,6 +575,15 @@ extern "C" fn driver() -> ! {
             serial,
             "prims: edge wakes {} of {} in a {} ms stretch, now() off after {}, by up to {} ticks; boundary passed mid-cut {} times",
             woken, tried, STRETCH_MS, off, worst, caught
+        )
+        .unwrap_infallible();
+        ufmt::uwriteln!(
+            serial,
+            "prims: from an interrupt, now() {} / {} / {} / {} ticks stale: give woke c {} after {} us; set woke c then d {} after {} / {} us, both got the bit {}, cleared {}; a {} ms timer started ran {} after {} us; a stopped one ran {} times",
+            isr.stale[0], isr.stale[1], isr.stale[2], isr.stale[3],
+            yes(isr.give_ok), isr.give_us, yes(isr.set_ok), isr.set_us[0], isr.set_us[1],
+            yes(isr.set_got), yes(isr.set_cleared), AFTER_MS, yes(isr.start_ok), isr.start_us,
+            isr.stopped_runs
         )
         .unwrap_infallible();
         // Up to 128 bytes are still queued: let them go (22 ms at 57 600 baud), or the

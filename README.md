@@ -211,7 +211,7 @@ Each milestone ends with a number you measured, not just "it works".
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
   | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 156 µs, 26, 72 µs |
-  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)); and 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)) | 48–52 µs, 96 µs |
+  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 104 µs, 72 µs, 104 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -1157,9 +1157,9 @@ every one whose condition now holds. Two details follow FreeRTOS:
   clears it.
 
 A wait for a group and a wait for notifications share the per-task mask: a task waits for one
-thing at a time, and a notify only looks at the mask when that task's `notify_waiting` is set. There
-is no `set` for interrupt handlers yet. It scans the tasks, so FreeRTOS hands that job to its timer
-task; a handler can notify a task instead.
+thing at a time, and a notify only looks at the mask when that task's `notify_waiting` is set.
+Interrupt handlers have `set_from_isr`, which settles the waiters right in the handler. FreeRTOS
+hands that job to its timer task; [why not here](#set-in-the-handler-not-in-the-daemon).
 
 ### Software timers
 
@@ -1311,6 +1311,161 @@ The analyser rows came a night later (the analyser had dropped off the USB hub),
 flashed in turn, two runs each. The transmit interrupt now wakes the writer with `notify_from_isr`,
 which names the task, where the old buffer channel's wake scanned for waiters: `shell` is chosen
 2.5 µs sooner. The receive side still scans; its 0.5 µs is two steps of the analyser's 0.25 µs.
+
+## Giving, setting and starting timers from an interrupt
+
+Interrupt handlers could send to a queue and notify a task. Now they can also give a semaphore, set
+bits in an event group, and start or stop a software timer: `Semaphore::give_from_isr`,
+`EventGroup::set_from_isr`, `Timer::start_from_isr` and `stop_from_isr` (FreeRTOS's
+`xSemaphoreGiveFromISR`, `xEventGroupSetBitsFromISR`, `xTimerStartFromISR` and `xTimerStopFromISR`).
+They keep the rules [`send_from_isr`](#sending-to-a-queue-from-an-interrupt) set. They never block
+and never treat the interrupted task as the caller. Each task they wake is compared with the
+interrupted task's priority, and if one outranks it, they cut the tickless stretch and ask for a
+switch through INT6. Before the scheduler starts there is no interrupted task; the kernel then
+compares with the highest possible priority, so nothing outranks it and no switch is asked for.
+
+### Give
+
+The kernel's `give_from_isr` adds one to the count and says whether anyone waits. When someone
+does, the out-of-line `wake_from_isr` that the UART's receive interrupt uses wakes them and cuts the
+stretch. The counting part is inlined into the handler, so a give that wakes nobody calls nothing.
+
+### Set in the handler, not in the daemon
+
+FreeRTOS's `xEventGroupSetBitsFromISR` doesn't set the bits. It queues the set for its timer task.
+A set walks every task waiting on the group, an unknown number, and FreeRTOS doesn't do work of
+unknown length inside an interrupt or with interrupts off. Its timer task does the walk with the
+scheduler locked and interrupts on. Neither reason holds here. Every kernel operation already runs
+with interrupts off, the task-side `set` included, so deferring would not make the walk
+interruptible. It would only move it into a task. And the walk has a bound: it looks at each task
+once, 7 in the prims image.
+
+So both were built, as scratch prims images whose `driver` ran only the from-interrupt rounds. The
+awake pin (D26) marks the handler's first instruction, and D27 falls at the end of its body. The
+deferred one ORs the
+bits into a pending word and notifies the daemon, which calls the task-side `set`. Each image was
+flashed in turn and captured for 3 s, 41 interrupts of each kind:
+
+| From Timer3's compare C interrupt (analyser, median) | **set in the handler** | set deferred to the daemon |
+|---|---|---|
+| the handler, first instruction to the end of its body | 58.75 µs | 23.75 µs |
+| first task chosen | 87.0 µs (`c`) | 51.5 µs (the daemon) |
+| the daemon's `set`, with interrupts off | – | 41.75 µs |
+| `c` chosen / `d` chosen | **87.0 / 135.75 µs** | 145.75 / 194.25 µs |
+| `c` / `d` running (the firmware's 4 µs stamp) | 104 / 152 µs | 160 / 208 µs |
+
+**It stays in the handler.** The waiters run about 58 µs sooner. Deferring makes the handler 35 µs
+shorter and gets the first switch 35.5 µs sooner, but that switch goes to the daemon, which then
+spends 42 µs with interrupts off on the same walk. So deferring splits the time with interrupts off
+into two pieces, 24 and 42 µs instead of 59, which would only matter to an interrupt that can't wait
+59 µs. It also needs somewhere to keep the pending bits (FreeRTOS's timer queue, which can be full,
+so its set from an interrupt can fail), puts a trip through the daemon before any waiter runs, and
+ties the waiters' latency to the daemon's priority.
+
+The set's handler takes 28.5 µs longer than a give's (58.75 against 30.25 µs). Most of that is
+`settle`, out of line: it saves 18 registers, keeps a 12-byte frame for the 32-bit values it runs
+out of registers for, and looks at all 7 tasks. A cheaper `settle` would speed up the task-side
+`set` too. That is left for later.
+
+### Timers, and a stale `now()`
+
+`start_from_isr` writes the timer table itself (interrupts are already off) and wakes the daemon
+with `notify_from_isr`, which compares the daemon with the interrupted task like every wake from a
+handler. FreeRTOS posts a command to its timer task's queue instead, and that can also be full.
+`stop_from_isr` only clears the table entry. As with the task-side `stop`, the daemon isn't woken;
+at worst it wakes once for nothing (one such wake blinded a check, below).
+
+**Starting a timer has to cut the stretch first.** In a stretched period the tick count only moves
+when something ends or cuts the period, so 7.5 ms into a stretch `now()` still says the tick the
+stretch began on. Tasks never see that, because they only run after a cut. A handler does see it:
+`start_from_isr` reads `now()` to work out the expiry, before anything has cut. A 5 ms timer
+started there would expire 2 ticks in the past and run at once. So `start_from_isr` calls
+`cut_stretch` before it reads the clock, whether or not the daemon will outrank the interrupted
+task.
+
+### Testing them
+
+**Host tests.** Seven new ones (66 in all) cover a give and a set from an interrupt: the wake (every
+waiter a set completes) and the comparison with the interrupted task, nobody waiting (the give only
+counts, the set only sets), a woken waiter's deadline cancelled, and never a switch at boot. One
+more puts the timer table and `notify_from_isr` together: a timer started from an interrupt wakes
+the daemon out of its timed wait. 12 deliberate mutations of the new code each fail at least one
+test. One of them, a give that blocks the interrupted task, is caught when the test build checks
+one of the kernel's `assert_unchecked` hints: at boot there is no current task to block, and the
+check aborts the run. `settle` now takes the priority to compare with, so the 40
+older mutations were run again too, and all are still caught.
+
+**On the board.** The prims image gets two more tasks, `c` (priority 3) and `d` (priority 2), and
+Timer3's compare C interrupt (vector 34; compare B does the edge sweep) makes one call per
+interrupt, half-way through a millisecond of a 20 ms stretch: stop a running 10 ms one-shot 5.5 ms
+in, give the semaphore `c` waits on 3.5 ms in, set the bit `c` and `d` wait for 7.5 ms in, and
+start a 5 ms one-shot 7.5 ms in. `c`, `d` and the timer's callback read Timer3 when they run, so
+each latency counts from the interrupt itself. Eight new checks, 27 in all:
+
+- every interrupt came inside an unbroken stretch: the handler notes `now()` first, and it must be
+  exactly as many ticks stale as the interrupt is into the stretch (give 3, set 7, start 7, stop 5;
+  below, why);
+- a give wakes `c`, running within 90 µs (72 now);
+- one set wakes `c` and then `d`, both get the bit, and their clear-on-exit empties the group; `c`
+  runs within 130 µs (104 now; deferred, it would be 160);
+- a timer started from the handler runs, 4–5 ms after the interrupt and not early (4 600 µs now);
+- a timer stopped from the handler never runs.
+
+**The first broken images found two holes in the check itself.** Of eight images, one per check,
+six failed the checks they were aimed at. The other two:
+
+- **A start that didn't cut the stretch passed everything.** Its timer ran 4 604 µs after the
+  interrupt, like the good image's. The analyser showed why: the daemon woke 7 ms into the start
+  round, half a millisecond before the interrupt, and that tick ended the stretch, so `now()` was
+  right anyway. The wake-up was left over from FAR, the 1 s one-shot the timer part stops after
+  32 ms. A task-side `stop` doesn't wake the daemon, so it sleeps on toward FAR's old expiry. With
+  the from-interrupt rounds added after the edge sweep, that expiry came 19 ms after the first of
+  them began: 7 ms into the start round. (In the builds that asked for no switch, the give and set
+  rounds lasted until then, so the same tick ended their stretches 19 and 15 ms in, not 20.) Now
+  the stop round comes first. Its
+  `STOPPED.start` makes the daemon plan again, which drops the stale wake-up. And the handler's
+  `now()` check makes the condition visible: a stretch that ends early fails the run, where before
+  it quietly blinded the other checks.
+- **A give that never woke `c` printed only the banner.** With `c` still on the semaphore, the set
+  woke only `d`, which didn't clear the bit. So EV_S stayed set, and `d`'s next wait returned at
+  once, forever, above `driver`: the trap three of the event-group images fell into. `d` now clears
+  too.
+
+Run again with both fixes, and with a ninth image that puts the stop round back last, each image
+fails what it was aimed at:
+
+| Broken | What hil saw |
+|---|---|
+| `give_from_isr` counts but never wakes the waiters | give woke `c` `no`; `c`, still on the semaphore, missed the set too |
+| the give wakes but asks for no switch (and cuts no stretch) | `c` ran 16 572 µs after the interrupt, when the stretch ended; the give gate |
+| `set_bits_from_isr` sets the bits but wakes nobody | set `no`; from the second round on, give `no` too (`c` still waited on the group) |
+| the set wakes but asks for no switch | `c` ran 12 572 µs after the interrupt; the set gate |
+| a woken waiter reads the group after clear-on-exit | both got the bit `no`, here and in the event-group round |
+| `start_from_isr` reads `now()` without cutting the stretch | the timer ran 88 µs after the interrupt instead of 4–5 ms |
+| `start_from_isr` doesn't wake the daemon | the timer never ran |
+| `stop_from_isr` does nothing | the stopped timer ran once |
+| the stop round last again | `now()` 0 ticks stale in the start round, and every other check passed, the start check included |
+
+The tool tests keep these lines (`test_prims_broken_from_isr_builds`).
+
+**What it costs.** Nothing outside the prims image. The other six images build to the same flash
+bytes as before: the new calls are only used there, and the kernel change (`wake` and `settle` now
+take the priority to compare with) compiles to the same instructions. Their hil runs give the
+numbers they gave before: bench 609 / 899 cycles a round trip, 47 / 70 / 90 / 100 for semaphore,
+mutex, queue and notify; inversion 22 676 / 2 184 µs; overflow halts at 314 → 317 B; the demo 1.22 %
+busy, `consumer` 88 / 156 µs after a send, and a key 64 µs (the firmware's 4 µs stamp, one step
+under the 68 µs of the last runs). All six modes pass.
+
+| prims, on the board | before | **after** |
+|---|---|---|
+| notify / semaphore wake; timer late; timeouts of 20 ms | 48–52 / 44–48 µs; 96 µs; 19 772–19 808 µs | 52 / 52–56 µs; 104 µs; 19 748–19 796 µs |
+| from an interrupt: give → `c` running; set → `c` / `d`; a 5 ms timer ran after | – | **72; 104 / 152; 4 600 µs** |
+| flash / RAM | 20 072 / 2 630 B | 24 296 / 3 561 B |
+
+The prims image has two more tasks and two more timers, so its kernel scans more each time. Its
+older wake figures moved by one or two of the stamp's 4 µs steps, and the 20 ms timeouts now end
+19.75–19.80 ms in, still inside `ms − 1` to `ms`. Which scan accounts for which step wasn't
+measured. The gates stay where they were.
 
 ## Measuring (M6) and testing (M7)
 

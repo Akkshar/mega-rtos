@@ -90,9 +90,17 @@ GATES = {
     # now (a semaphore give, the same way: 48 us).
     "notify_wake_us": 64,
     # prims: the timer daemon (above every other task) running a 10 ms timer's callback,
-    # after the tick it expired on: 96 us now, on every run (the tick that ends idle's
-    # stretched period undoes the daemon's timed wait, the switch, the table's scan).
+    # after the tick it expired on: 104 us now, on every run (the tick that ends idle's
+    # stretched period undoes the daemon's timed wait, the switch, the table's scan); 96 us
+    # before the image had six timers (two more to scan) and seven tasks.
     "timer_late_us": 120,
+    # prims: Timer3's compare C interrupt -> the task its give woke running, 72 us now
+    # (the handler, INT6, the switch).
+    "isr_give_wake_us": 90,
+    # prims: the same for a set that wakes two tasks, to the first of them: 104 us now. The
+    # handler wakes both (an out-of-line scan over the seven tasks, ~30 us more than the
+    # give's); deferring the set to the timer daemon, as FreeRTOS does, made it 160 us.
+    "isr_set_wake_us": 130,
 }
 
 # Every image prints this first (src/main.rs). Two in one capture mean the board
@@ -144,6 +152,18 @@ PRIMS_EDGE = re.compile(
     r"prims: edge wakes (\d+) of (\d+) in a (\d+) ms stretch, now\(\) off after (\d+), "
     r"by up to (\d+) ticks; boundary passed mid-cut (\d+) times"
 )
+# Since 2026-12-10: give, set, timer start and stop from Timer3's compare C interrupt.
+PRIMS_ISR = re.compile(
+    r"prims: from an interrupt, now\(\) (?P<stale_give>\d+) / (?P<stale_set>\d+) / (?P<stale_start>\d+) / "
+    r"(?P<stale_stop>\d+) ticks stale: give woke c (?P<give_ok>yes|no) after (?P<give_us>\d+) us; "
+    r"set woke c then d (?P<set_ok>yes|no) after (?P<set_us>\d+) / (?P<set2_us>\d+) us, "
+    r"both got the bit (?P<got>yes|no), cleared (?P<cleared>yes|no); "
+    r"a (?P<after_ms>\d+) ms timer started ran (?P<start_ok>yes|no) after (?P<start_us>\d+) us; "
+    r"a stopped one ran (?P<stopped_runs>\d+) times"
+)
+# The give, set, start and stop interrupts come 3.5, 7.5, 7.5 and 5.5 ms into the wait
+# (prims.rs `from_isr`), so in an unbroken stretch now() is this many ticks behind.
+ISR_STALE = (3, 7, 7, 5)
 # The same line goes on with the timeout rounds (since 2026-12-08).
 TIMEOUTS = re.compile(
     r"(\d+) ms timeouts: semaphore gave up (\d+)/(\d+) after (\d+)-(\d+) us, "
@@ -422,14 +442,16 @@ def check_inversion(lines, gates=GATES):
 
 
 def check_prims(lines, gates=GATES):
-    """The prims build runs one round after another of task notifications, event groups
-    and software timers (src/prims.rs) and prints a line on each. Every round must pass:
+    """The prims build runs one round after another of task notifications, event groups,
+    software timers, interrupt wakes in a tickless stretch and the `_from_isr` calls
+    (src/prims.rs) and prints a line on each. Every round must pass:
     a wake that doesn't switch at once, a lost bit or a late timer is a bug whenever it
     happens."""
     notify = [m for m in map(PRIMS_NOTIFY.search, lines) if m]
     events = [m for m in map(PRIMS_EVENTS.search, lines) if m]
     timers = [m for m in map(PRIMS_TIMERS.search, lines) if m]
     edge = [m for m in map(PRIMS_EDGE.search, lines) if m]
+    isr = [m for m in map(PRIMS_ISR.search, lines) if m]
     every = lambda rows, g: bool(rows) and all(m[g] == "yes" for m in rows)
     nums = lambda rows, g: [int(m[g]) for m in rows]
     span = lambda xs: [min(xs, default=None), max(xs, default=None)]
@@ -437,7 +459,7 @@ def check_prims(lines, gates=GATES):
     ms = {int(m[5]) for m in notify} | {int(m[4]) for m in events}
     ms = ms.pop() if len(ms) == 1 else None
     metrics = {
-        "rounds": min(len(notify), len(events), len(timers), len(edge)),
+        "rounds": min(len(notify), len(events), len(timers), len(edge), len(isr)),
         "notify_wake_us": span(nums(notify, 3)),
         "semaphore_wake_us": span(nums(notify, 4)),
         "timeout_ms": ms,
@@ -451,9 +473,18 @@ def check_prims(lines, gates=GATES):
         "edge_now_off_after": max(nums(edge, 4), default=None),
         "edge_now_off_by_ticks": max(nums(edge, 5), default=None),
         "edge_boundary_mid_cut": span(nums(edge, 6)),
+        # Each distinct (give, set, start, stop) seen; one, ISR_STALE, when all is well.
+        "isr_now_stale_ticks": [list(t) for t in sorted({tuple(int(m[f"stale_{k}"]) for k in ("give", "set", "start", "stop")) for m in isr})],
+        "isr_give_wake_us": span(nums(isr, "give_us")),
+        "isr_set_wake_us": span(nums(isr, "set_us")),
+        "isr_set_second_wake_us": span(nums(isr, "set2_us")),
+        "isr_timer_after_us": span(nums(isr, "start_us")),
+        "isr_stopped_timer_runs": max(nums(isr, "stopped_runs"), default=None),
     }
     within = lambda xs, lo, hi: bool(xs) and all(lo <= x <= hi for x in xs)
     late = gates["timer_late_us"]
+    after_ms = {int(m["after_ms"]) for m in isr}
+    after_ms = after_ms.pop() if len(after_ms) == 1 else None
     checks = {
         **booted(lines, "prims"),
         "at least 2 rounds": metrics["rounds"] >= 2,
@@ -483,6 +514,24 @@ def check_prims(lines, gates=GATES):
         "edge: now() is right after every wake": bool(edge) and metrics["edge_now_off_after"] == 0,
         "edge: the sweep caught a boundary passing mid-cut": bool(edge)
         and all(int(m[6]) > 0 for m in edge),
+        # From Timer3's compare C interrupt, half-way through a ms of a tickless stretch.
+        # The checks below can only see a missing cut if the stretch was still running
+        # when the interrupt came: now() as the handler found it says so.
+        f"isr: every interrupt came inside an unbroken stretch (now() {' / '.join(map(str, ISR_STALE))} ticks stale)": bool(isr)
+        and metrics["isr_now_stale_ticks"] == [list(ISR_STALE)],
+        "isr: a give wakes the waiting task": every(isr, "give_ok"),
+        f"isr: give wake <= {gates['isr_give_wake_us']} us": bool(isr)
+        and metrics["isr_give_wake_us"][1] <= gates["isr_give_wake_us"],
+        "isr: one set wakes c then d, both with the bit, and clear on exit empties the group": bool(isr)
+        and all(m["set_ok"] == m["got"] == m["cleared"] == "yes" for m in isr),
+        f"isr: set wakes the first waiter <= {gates['isr_set_wake_us']} us": bool(isr)
+        and metrics["isr_set_wake_us"][1] <= gates["isr_set_wake_us"],
+        "isr: a timer started from an interrupt runs (the daemon was woken)": every(isr, "start_ok"),
+        # now() is stale inside a stretch until something cuts it: a start that used it
+        # as it was would expire early.
+        "isr: it runs ms - 1 to ms after the interrupt, not early": after_ms is not None
+        and within(nums(isr, "start_us"), after_ms * 1000 - 1000, after_ms * 1000 + late),
+        "isr: a timer stopped from an interrupt never runs": bool(isr) and metrics["isr_stopped_timer_runs"] == 0,
     }
     return metrics, checks
 

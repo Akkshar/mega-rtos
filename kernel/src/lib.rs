@@ -1,8 +1,8 @@
 //! mega-rtos's scheduling decisions as plain code over plain data: which task runs next,
 //! the sorted list of sleepers, wait channels, semaphore counts, mutex ownership with
-//! priority inheritance, message queues (with a send for interrupt handlers), deadlines
-//! on every blocking call, task notifications, event groups and software timers'
-//! bookkeeping (`timers`).
+//! priority inheritance, message queues, deadlines on every blocking call, task
+//! notifications, event groups and software timers' bookkeeping (`timers`). Interrupt
+//! handlers have their own queue send, semaphore give, notify and event set (`_from_isr`).
 //! Nothing here touches registers, interrupts or stacks, so it builds and is unit-tested
 //! on a PC (`cargo test`, see the README).
 //!
@@ -779,8 +779,35 @@ impl<const N: usize> Sched<N> {
     /// anyway.
     #[inline(always)]
     pub fn wake_from_isr(&mut self, chan: *const ()) -> bool {
-        let interrupted = if self.current < N { self.prio[self.current] } else { u8::MAX };
-        self.wake(chan, interrupted)
+        self.wake(chan, self.interrupted_prio())
+    }
+
+    /// The priority the `_from_isr` calls compare a woken task with: that of the task the
+    /// interrupt landed in. The boot context (`current == N`) has none, so nothing outranks
+    /// it: starting the scheduler picks the best task anyway.
+    #[inline(always)]
+    fn interrupted_prio(&self) -> u8 {
+        if self.current < N { self.prio[self.current] } else { u8::MAX }
+    }
+
+    /// For interrupt handlers: adds one to `s` (FreeRTOS's `xSemaphoreGiveFromISR`). Like
+    /// `send_from_isr`, it never marks `current` as anything, and it leaves the wake to the
+    /// caller, so that the scan can run out of line. True if tasks were waiting: they are
+    /// no longer counted, and the handler wakes them with `wake_from_isr(s.chan())`, which
+    /// says whether to ask for a switch.
+    ///
+    /// # Safety
+    /// Nothing else may touch `s` meanwhile (on the AVR: interrupts off, as in a handler).
+    #[inline(always)]
+    pub unsafe fn give_from_isr(&mut self, s: &Semaphore) -> bool {
+        unsafe {
+            s.add();
+            if *s.waiters.get() == 0 {
+                return false;
+            }
+            *s.waiters.get() = 0;
+        }
+        true
     }
 
     /// Sets `bits` in task `t`'s notification bits (FreeRTOS's `xTaskNotify` with
@@ -803,8 +830,7 @@ impl<const N: usize> Sched<N> {
     /// `t` must be a task id.
     #[inline(always)]
     pub unsafe fn notify_from_isr(&mut self, t: usize, bits: u32) -> bool {
-        let interrupted = if self.current < N { self.prio[self.current] } else { u8::MAX };
-        unsafe { self.notify_at(t, bits, interrupted) }
+        unsafe { self.notify_at(t, bits, self.interrupted_prio()) }
     }
 
     /// # Safety
@@ -893,21 +919,47 @@ impl<const N: usize> Sched<N> {
             if *g.waiters.get() == 0 {
                 return false;
             }
-            self.settle(g)
+            self.settle(g, self.current_prio())
+        }
+    }
+
+    /// For interrupt handlers: `set_bits`, waking every waiter whose condition now holds
+    /// right here. True if one of them outranks the task the interrupt landed in, so the
+    /// handler should ask for a switch (never from the boot context, as with
+    /// `wake_from_isr`). Like the other `_from_isr` calls it never marks `current`.
+    ///
+    /// FreeRTOS's `xEventGroupSetBitsFromISR` doesn't do this in the handler: it queues the
+    /// set for its timer task, because walking the waiters takes a time that grows with
+    /// their number. FreeRTOS walks them with interrupts on (the scheduler suspended), so
+    /// handing the walk to a task keeps interrupt latency bounded. Here every kernel call
+    /// runs with interrupts off, so the walk blocks interrupts wherever it runs, and the
+    /// scan is bounded by `N` anyway; the README ("From an interrupt") has the measured
+    /// comparison.
+    ///
+    /// # Safety
+    /// Nothing else may touch `g` meanwhile (on the AVR: interrupts off, as in a handler).
+    #[inline(always)]
+    pub unsafe fn set_bits_from_isr(&mut self, g: &EventGroup, bits: u32) -> bool {
+        unsafe {
+            *g.bits.get() |= bits;
+            if *g.waiters.get() == 0 {
+                return false;
+            }
+            self.settle(g, self.interrupted_prio())
         }
     }
 
     /// Wakes each task waiting on `g` whose condition holds for `g`'s bits, giving it
     /// those bits (`wait_got`), and only then clears the bits of the woken waiters that
     /// asked for `event::CLEAR`. So two such waiters for the same bit both get it, as in
-    /// FreeRTOS: each task's condition is judged against the bits as they were set.
+    /// FreeRTOS: each task's condition is judged against the bits as they were set. True
+    /// if a woken task's priority is above `me`: the setter's, or the interrupted task's.
     ///
     /// # Safety
-    /// As for `set_bits`.
-    unsafe fn settle(&mut self, g: &EventGroup) -> bool {
+    /// Nothing else may touch `g` meanwhile.
+    unsafe fn settle(&mut self, g: &EventGroup, me: u8) -> bool {
         let chan = g.chan();
         let bits = unsafe { *g.bits.get() };
-        let me = unsafe { self.current_prio() };
         let mut clear = 0;
         let mut outranked = false;
         for t in 0..N {

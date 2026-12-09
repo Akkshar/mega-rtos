@@ -901,3 +901,119 @@ fn event_and_notify_waits_share_a_mask_but_not_their_wakes() {
     assert!(!set_bits(&mut s, 1, &g, 0b1));
     assert_eq!((s.state[2], s.state[3]), (State::Ready, State::Blocked), "nor a set a notify");
 }
+
+// --- giving, setting and starting timers from an interrupt -------------------------------
+
+/// An interrupt that lands in task `id` gives `sem`, as the firmware's handler does: true
+/// if it should ask for a switch (`give_from_isr` found waiters, and `wake_from_isr` woke
+/// one that outranks `id`).
+fn give_from_isr(s: &mut Sched<6>, id: usize, sem: &Semaphore) -> bool {
+    run(s, id);
+    let wake = unsafe { s.give_from_isr(sem) };
+    wake && s.wake_from_isr(sem.chan())
+}
+
+fn set_bits_from_isr(s: &mut Sched<6>, id: usize, g: &EventGroup, bits: u32) -> bool {
+    run(s, id);
+    unsafe { s.set_bits_from_isr(g, bits) }
+}
+
+#[test]
+fn give_from_isr_wakes_the_waiter_and_compares_it_with_the_interrupted_task() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let sem = Semaphore::new(0);
+    assert!(!take(&mut s, 2, &sem), "the count is 0: task 2 (prio 2) waits");
+    assert!(give_from_isr(&mut s, 1, &sem), "lands in task 1 (prio 1): switch");
+    assert_eq!((s.state[2], unsafe { (sem.count(), sem.waiters()) }), (State::Ready, (1, 0)));
+    assert!(take(&mut s, 2, &sem), "woken, task 2 takes the one given");
+    assert!(!take(&mut s, 2, &sem));
+    assert!(!give_from_isr(&mut s, 3, &sem), "lands in task 3 (prio 3): no switch");
+    assert_eq!(s.state[2], State::Ready, "but task 2 is woken all the same");
+    assert_eq!((s.current, s.state[3]), (3, State::Ready), "and the interrupted task is left alone");
+}
+
+#[test]
+fn give_from_isr_with_nobody_waiting_only_counts() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let sem = Semaphore::new(254);
+    run(&mut s, 1);
+    assert!(!unsafe { s.give_from_isr(&sem) }, "nobody counted: no scan to do");
+    assert!(!unsafe { s.give_from_isr(&sem) });
+    assert_eq!(unsafe { sem.count() }, 255, "stops at 255, as `give` does");
+    assert_eq!((s.state, s.waiting_on[1]), ([State::Ready; 6], null()), "nobody blocked");
+}
+
+#[test]
+fn give_from_isr_cancels_a_deadline_and_never_switches_at_boot() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    let sem = Semaphore::new(0);
+    assert_eq!(take_until(&mut s, 2, &sem, 10, 0), Timed::Waiting);
+    assert!(!give_from_isr(&mut s, 6, &sem), "the boot context: no task to compare with");
+    assert_eq!((s.state[2], sleepers(&s), s.timed[2]), (State::Ready, vec![], false));
+    assert_eq!(take_until(&mut s, 2, &sem, 10, 1), Timed::Done(()));
+}
+
+#[test]
+fn set_bits_from_isr_wakes_every_waiter_it_completes_and_compares_with_the_interrupted_task() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let g = EventGroup::new();
+    assert_eq!(wait_bits(&mut s, 3, &g, 0b01, event::CLEAR), None);
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b01, 0), None);
+    assert_eq!(wait_bits(&mut s, 4, &g, 0b10, 0), None);
+    assert!(set_bits_from_isr(&mut s, 1, &g, 0b01), "lands in task 1 (prio 1): switch");
+    assert_eq!((s.state[2], s.state[3], s.state[4]), (State::Ready, State::Ready, State::Blocked));
+    assert_eq!(unsafe { (g.bits(), g.waiters()) }, (0, 1), "cleared once both were judged");
+    assert_eq!(wait_bits(&mut s, 3, &g, 0b01, event::CLEAR), Some(0b01));
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b01, 0), Some(0b01), "task 2 got the bit too");
+    // Waking a task that doesn't outrank the interrupted one: woken, no switch.
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b01, 0), None);
+    assert!(!set_bits_from_isr(&mut s, 3, &g, 0b01), "prio 2 doesn't outrank prio 3");
+    assert_eq!((s.state[2], s.current, s.state[3]), (State::Ready, 3, State::Ready));
+}
+
+#[test]
+fn set_bits_from_isr_with_nobody_waiting_only_sets_and_a_woken_deadline_is_cancelled() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    let g = EventGroup::new();
+    assert!(!set_bits_from_isr(&mut s, 1, &g, 0b100));
+    assert_eq!((unsafe { g.bits() }, s.state), (0b100, [State::Ready; 6]));
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.wait_bits_until(&g, 0b1, 0, 10, 0) }, Timed::Waiting);
+    assert!(set_bits_from_isr(&mut s, 1, &g, 0b1));
+    assert_eq!((s.state[2], sleepers(&s), s.timed[2]), (State::Ready, vec![], false));
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.wait_bits_until(&g, 0b1, 0, 10, 1) }, Timed::Done(0b101), "both bits");
+}
+
+#[test]
+fn set_bits_from_isr_never_switches_at_boot() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    let g = EventGroup::new();
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), None);
+    assert!(!set_bits_from_isr(&mut s, 6, &g, 0b1), "the boot context: no task to compare with");
+    assert_eq!(s.state[2], State::Ready);
+}
+
+/// What the firmware's `Timer::start_from_isr` does once `now()` is right: the table, then
+/// a notify for the daemon (bit 1, `WAKE` there). The decisions are the table's and
+/// `notify_from_isr`'s, tested above; this is how they fit together.
+#[test]
+fn a_timer_started_from_an_interrupt_wakes_the_daemon_from_its_timed_wait() {
+    let mut s = sched([1, 2, 1, 4, 1]); // task 4 (prio 4) is the daemon
+    let mut t = Timers::<2>::new();
+    t.start(0, 50, 0);
+    assert_eq!(t.pop_due(10), Due::At(50));
+    run(&mut s, 4);
+    assert_eq!(unsafe { s.notify_wait_until(1, 50, 10) }, Timed::Waiting, "sleeps until 50");
+    // At tick 12 an interrupt lands in task 1 and starts timer 1 for 5 ms.
+    t.start(1, 12 + 5, 0);
+    run(&mut s, 1);
+    assert!(unsafe { s.notify_from_isr(4, 1) }, "the daemon outranks task 1: switch");
+    assert_eq!((s.state[4], sleepers(&s), s.timed[4]), (State::Ready, vec![], false));
+    run(&mut s, 4);
+    assert_eq!(unsafe { s.notify_wait_until(1, 50, 12) }, Timed::Done(1));
+    assert_eq!(t.pop_due(12), Due::At(17), "the new timer comes first now");
+    // A stop from an interrupt changes only the table: the daemon finds out when it wakes.
+    t.stop(1);
+    assert_eq!(t.pop_due(17), Due::At(50));
+}

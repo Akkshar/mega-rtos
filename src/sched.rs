@@ -75,8 +75,10 @@
 //! is switched back in it is still inside its critical section, and the tick can't
 //! slip in between "mark myself sleeping" and "switch away".
 //!
-//! Interrupt handlers can wake tasks too: `wake_from_isr` (the UART's transmit side) and
-//! `Queue::send_from_isr` (its receive side). If the woken task outranks the interrupted one, the handler doesn't switch itself: it asks
+//! Interrupt handlers can wake tasks too: `Queue::send_from_isr` (the UART's receive
+//! side), `notify_from_isr` (its transmit side), `Semaphore::give_from_isr`,
+//! `EventGroup::set_from_isr`, and `timers::Timer::start_from_isr`, which notifies the
+//! timer daemon. If the woken task outranks the interrupted one, the handler doesn't switch itself: it asks
 //! for a switch by toggling PE6, and INT6 fires as soon as the handler's `reti` has
 //! returned (after one instruction of the interrupted task, as after every `reti`).
 //! INT6's vector saves the frame exactly as the tick does, so the interrupted task is
@@ -106,14 +108,14 @@ pub type Stack = [u8; STACK_SIZE];
 
 /// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, the
 /// `inversion` build idle plus low, medium and high, the `prims` build idle plus driver,
-/// two waiters and the timer daemon, and the `overflow` build idle plus the task that
+/// four waiters and the timer daemon, and the `overflow` build idle plus the task that
 /// overruns its stack.
 pub const TASKS: usize = if cfg!(feature = "bench") {
     3
 } else if cfg!(feature = "inversion") {
     4
 } else if cfg!(feature = "prims") {
-    5
+    7
 } else if cfg!(feature = "overflow") {
     2
 } else {
@@ -642,6 +644,19 @@ impl Semaphore {
             }
         })
     }
+
+    /// For interrupt handlers (interrupts are off): adds one, FreeRTOS's
+    /// `xSemaphoreGiveFromISR`. If that wakes a task that outranks the interrupted one,
+    /// the switch is requested for when the handler returns, as in `wake_from_isr`.
+    #[cfg_attr(not(feature = "prims"), allow(dead_code))]
+    #[inline(always)]
+    pub unsafe fn give_from_isr(&self) {
+        unsafe {
+            if k().give_from_isr(&self.0) {
+                wake_from_isr(self.0.chan()); // a call: see `wake_from_isr`
+            }
+        }
+    }
 }
 
 /// An event group: 32 bits that tasks set, clear and wait for (FreeRTOS's event groups).
@@ -653,8 +668,7 @@ impl Semaphore {
 /// Where a semaphore counts, these are flags: setting a bit twice is setting it once.
 /// Use them for state that several tasks look at ("Wi-Fi is up", "all three sensors
 /// have a reading"); for a stream of events to one task, use a queue or notifications.
-/// No `set` for interrupt handlers yet: it scans the tasks, so FreeRTOS hands that job
-/// to its timer task. Notify a task from the handler instead.
+/// Interrupt handlers set bits with `set_from_isr`.
 #[allow(dead_code)]
 pub struct EventGroup(kernel::EventGroup);
 
@@ -672,6 +686,16 @@ impl EventGroup {
                 yield_now();
             }
         });
+    }
+
+    /// For interrupt handlers (interrupts are off): sets `bits` and wakes every task whose
+    /// wait that completes, here in the handler. If one of them outranks the interrupted
+    /// task, the switch is requested for when the handler returns. FreeRTOS hands this
+    /// job to its timer task instead (`kernel::Sched::set_bits_from_isr` and the README's
+    /// "From an interrupt" have why this one doesn't).
+    #[inline(always)]
+    pub unsafe fn set_from_isr(&self, bits: u32) {
+        unsafe { set_bits_from_isr(&self.0, bits) }
     }
 
     /// Clears `bits` and returns the bits as they were.
@@ -989,6 +1013,19 @@ pub fn notify_wait_until(mask: u32, at: u32) -> Option<u32> {
 pub unsafe fn notify_from_isr(task: usize, bits: u32) {
     unsafe {
         if k().notify_from_isr(task, bits) {
+            tick::cut_stretch();
+            request_switch();
+        }
+    }
+}
+
+/// `EventGroup::set_from_isr`, out of line like `notify_from_isr`: the scan over the
+/// waiters needs registers the handler would otherwise save on every run.
+#[cfg_attr(not(feature = "prims"), allow(dead_code))]
+#[inline(never)]
+unsafe fn set_bits_from_isr(g: &kernel::EventGroup, bits: u32) {
+    unsafe {
+        if k().set_bits_from_isr(g, bits) {
             tick::cut_stretch();
             request_switch();
         }

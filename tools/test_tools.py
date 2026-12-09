@@ -37,17 +37,20 @@ bench: uncontended semaphore take+give min 47, mutex lock+unlock min 70, queue s
 bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer read 7 cycles)
 """
 
-# A real run from 2026-12-09 (after the tickless fix), its first two rounds.
+# A real run from 2026-12-10 (with the calls from an interrupt, stop round first), its
+# first two rounds.
 PRIMS_LOG = """\
-mega-rtos prims: 5 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 48 us), 20 ms timeout after 19808 us
-prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19772 us
-prims: timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us
+mega-rtos prims: 7 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 56 us), 20 ms timeout after 19792 us
+prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19748 us
+prims: timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; earlier start woke the daemon yes after 15052 us
 prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
-prims: notify switched at once yes, other bit kept yes, wake 48 us (semaphore 44 us), 20 ms timeout after 19808 us
-prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19772 us
-prims: timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us
+prims: from an interrupt, now() 3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times
+prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 52 us), 20 ms timeout after 19796 us
+prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19748 us
+prims: timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; earlier start woke the daemon yes after 15052 us
 prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
+prims: from an interrupt, now() 3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times
 """
 
 # A real run, cut to its last dives: the board prints one line per dive (3 bytes deeper
@@ -350,16 +353,22 @@ class TestHilParsers(unittest.TestCase):
     def test_prims(self):
         metrics, checks = hil.check_prims(PRIMS_LOG.splitlines())
         self.assertEqual(metrics["rounds"], 2)
-        self.assertEqual(metrics["notify_wake_us"], [48, 52])
-        self.assertEqual(metrics["semaphore_wake_us"], [44, 48])
+        self.assertEqual(metrics["notify_wake_us"], [52, 52])
+        self.assertEqual(metrics["semaphore_wake_us"], [52, 56])
         self.assertEqual(metrics["timeout_ms"], 20)
-        self.assertEqual(metrics["notify_timeout_after_us"], [19808, 19808])
+        self.assertEqual(metrics["notify_timeout_after_us"], [19792, 19796])
         self.assertEqual(metrics["timer_runs"], [100])
-        self.assertEqual(metrics["timer_late_us_max"], 96)
+        self.assertEqual(metrics["timer_late_us_max"], 104)
         self.assertEqual(metrics["edge_wakes"], ["124/124"])
         self.assertEqual(metrics["edge_now_off_after"], 0)
         self.assertEqual(metrics["edge_boundary_mid_cut"], [7, 7])
-        self.assertEqual(len(checks), 19)
+        self.assertEqual(metrics["isr_now_stale_ticks"], [[3, 7, 7, 5]])
+        self.assertEqual(metrics["isr_give_wake_us"], [72, 72])
+        self.assertEqual(metrics["isr_set_wake_us"], [104, 104])
+        self.assertEqual(metrics["isr_set_second_wake_us"], [152, 152])
+        self.assertEqual(metrics["isr_timer_after_us"], [4600, 4600])
+        self.assertEqual(metrics["isr_stopped_timer_runs"], 0)
+        self.assertEqual(len(checks), 27)
         self.assertTrue(all(checks.values()), checks)
 
     def test_prims_broken_builds(self):
@@ -367,37 +376,37 @@ class TestHilParsers(unittest.TestCase):
         # the matching part of the real run, and the checks that have to catch it.
         cases = [
             # notify left the woken task Ready without switching to it
-            ("switched at once yes, other bit kept yes, wake 52 us (semaphore 48 us)",
+            ("switched at once yes, other bit kept yes, wake 52 us (semaphore 56 us)",
              "switched at once no, other bit kept yes, wake 100 us (semaphore 100 us)",
              ["notify: the woken task runs before notify returns", "notify: wake <= 64 us"]),
             # a timeout's deadline a tick late
-            ("timeout after 19808 us", "timeout after 20808 us",
+            ("timeout after 19792 us", "timeout after 20808 us",
              ["timeouts: notify and event waits give up after ms - 1 to ms"]),
             # a woken waiter read the group after `a`'s clear-on-exit instead of what was set
             ("both got the bits yes", "both got the bits no", ["events: both get the bits as they were set"]),
             # an auto-reload period a tick long
-            ("timers 100 runs of 100, late max 96 us", "timers 91 runs of 100, late max 90096 us",
+            ("timers 100 runs of 100, late max 104 us", "timers 91 runs of 100, late max 90096 us",
              ["timers: exactly 100 runs of the 10 ms timer", "timers: late <= 120 us"]),
             # the daemon slept a tick past each expiry
-            ("timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; "
-             "earlier start woke the daemon yes after 15048 us",
+            ("timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; "
+             "earlier start woke the daemon yes after 15052 us",
              "timers 99 runs of 100, late max 1096 us, stopped yes; one-shot once yes after 51044 us; "
              "earlier start woke the daemon yes after 16048 us",
              ["timers: exactly 100 runs of the 10 ms timer", "timers: late <= 120 us",
               "timers: a 50 ms one-shot runs once, 49-50 ms after its start",
               "timers: a start wakes the daemon to run an earlier timer on time"]),
             # stop did nothing
-            ("late max 96 us, stopped yes; one-shot once yes after 50044 us",
+            ("late max 104 us, stopped yes; one-shot once yes after 50052 us",
              "late max 104 us, stopped no; one-shot once yes after 49968 us",
              ["timers: a stopped timer stays stopped"]),
             # start expired a tick late
-            ("one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us",
+            ("one-shot once yes after 50052 us; earlier start woke the daemon yes after 15052 us",
              "one-shot once yes after 51044 us; earlier start woke the daemon yes after 16048 us",
              ["timers: a 50 ms one-shot runs once, 49-50 ms after its start",
               "timers: a start wakes the daemon to run an earlier timer on time"]),
             # start didn't wake the daemon, which never ran a timer
-            ("timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; "
-             "earlier start woke the daemon yes after 15048 us",
+            ("timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; "
+             "earlier start woke the daemon yes after 15052 us",
              "timers 0 runs of 100, late max 0 us, stopped yes; one-shot once no after 0 us; "
              "earlier start woke the daemon no after 0 us",
              ["timers: exactly 100 runs of the 10 ms timer",
@@ -430,13 +439,67 @@ class TestHilParsers(unittest.TestCase):
         # bit, set waking only its first waiter, settle ignoring clear-on-exit).
         _, checks = hil.check_prims(PRIMS_LOG.splitlines()[:1])
         failed = [k for k, v in checks.items() if not v]
-        self.assertEqual(len(failed), 16, failed)
+        self.assertEqual(len(failed), 24, failed)
         # The checks those three were meant for, one at a time.
         for yes, no in (("other bit kept yes", "other bit kept no"),
                         ("woke a then b yes", "woke a then b no"),
                         ("cleared on exit yes", "cleared on exit no")):
             _, checks = hil.check_prims(PRIMS_LOG.replace(yes, no).splitlines())
             self.assertEqual(sum(not v for v in checks.values()), 1, no)
+
+    def test_prims_broken_from_isr_builds(self):
+        # The from-an-interrupt images (README: "Giving, setting and starting timers from an
+        # interrupt"): what each printed, a line per round (one when both rounds matched),
+        # in place of the good image's lines.
+        p = "prims: from an interrupt, now() "
+        cases = [
+            # give_from_isr counts but never wakes: c stays on ISR_SEM and misses the set
+            ([p + "3 / 7 / 7 / 5 ticks stale: give woke c no after 0 us; set woke c then d no after 96 / 0 us, both got the bit no, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times"],
+             ["isr: a give wakes the waiting task",
+              "isr: one set wakes c then d, both with the bit, and clear on exit empties the group"]),
+            # the give wakes but asks for no switch: c runs when the stretch ends
+            ([p + "3 / 7 / 7 / 5 ticks stale: give woke c yes after 16572 us; set woke c then d yes after 108 / 156 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times"],
+             ["isr: give wake <= 90 us"]),
+            # set_bits_from_isr wakes nobody: from round 2, c still waits on the group
+            ([p + "3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d no after 0 / 0 us, both got the bit no, cleared no; a 5 ms timer started ran yes after 4604 us; a stopped one ran 0 times",
+              p + "3 / 7 / 7 / 5 ticks stale: give woke c no after 0 us; set woke c then d no after 0 / 0 us, both got the bit no, cleared no; a 5 ms timer started ran yes after 4604 us; a stopped one ran 0 times"],
+             ["isr: a give wakes the waiting task",
+              "isr: one set wakes c then d, both with the bit, and clear on exit empties the group"]),
+            # the set wakes but asks for no switch
+            ([p + "3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 12572 / 12620 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4604 us; a stopped one ran 0 times"],
+             ["isr: set wakes the first waiter <= 130 us"]),
+            # start_from_isr reads now() without cutting the stretch: the timer runs at once
+            ([p + "3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 88 us; a stopped one ran 0 times"],
+             ["isr: it runs ms - 1 to ms after the interrupt, not early"]),
+            # start_from_isr doesn't wake the daemon
+            ([p + "3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran no after 0 us; a stopped one ran 0 times"],
+             ["isr: a timer started from an interrupt runs (the daemon was woken)",
+              "isr: it runs ms - 1 to ms after the interrupt, not early"]),
+            # stop_from_isr does nothing
+            ([p + "3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 1 times"],
+             ["isr: a timer stopped from an interrupt never runs"]),
+            # the stop round last again: FAR's leftover wake-up ends the start round's stretch
+            # first, and nothing else notices
+            ([p + "3 / 7 / 0 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4604 us; a stopped one ran 0 times"],
+             ["isr: every interrupt came inside an unbroken stretch (now() 3 / 7 / 7 / 5 ticks stale)"]),
+        ]
+        good = [line for line in PRIMS_LOG.splitlines() if line.startswith(p)]
+        self.assertEqual(len(good), 2)
+        for lines, names in cases:
+            log = PRIMS_LOG
+            for g, b in zip(good, lines * 2 if len(lines) == 1 else lines):
+                log = log.replace(g, b, 1)
+            self.assertNotEqual(log, PRIMS_LOG)
+            _, checks = hil.check_prims(log.splitlines())
+            self.assertEqual(sorted(k for k, v in checks.items() if not v), sorted(names), lines[-1])
+        # The other one, a woken waiter reading the group after clear-on-exit, also fails the
+        # event-group round; it is the old broken image's case above, with the isr line too.
+        log = PRIMS_LOG.replace("both got the bits yes", "both got the bits no").replace(
+            "both got the bit yes", "both got the bit no")
+        _, checks = hil.check_prims(log.splitlines())
+        self.assertEqual(sorted(k for k, v in checks.items() if not v),
+                         ["events: both get the bits as they were set",
+                          "isr: one set wakes c then d, both with the bit, and clear on exit empties the group"])
 
     def test_inversion(self):
         metrics, checks = hil.check_inversion(INVERSION_LOG.splitlines())
