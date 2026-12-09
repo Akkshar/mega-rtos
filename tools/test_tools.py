@@ -37,15 +37,17 @@ bench: uncontended semaphore take+give min 47, mutex lock+unlock min 70, queue s
 bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer read 7 cycles)
 """
 
-# A real run from 2026-12-09, its first two rounds.
+# A real run from 2026-12-09 (after the tickless fix), its first two rounds.
 PRIMS_LOG = """\
 mega-rtos prims: 5 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-prims: notify switched at once yes, other bit kept yes, wake 48 us (semaphore 48 us), 20 ms timeout after 19808 us
+prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 48 us), 20 ms timeout after 19808 us
 prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19772 us
 prims: timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us
-prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 48 us), 20 ms timeout after 19568 us
+prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
+prims: notify switched at once yes, other bit kept yes, wake 48 us (semaphore 44 us), 20 ms timeout after 19808 us
 prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19772 us
 prims: timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us
+prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
 """
 
 # A real run, cut to its last dives: the board prints one line per dive (3 bytes deeper
@@ -349,12 +351,15 @@ class TestHilParsers(unittest.TestCase):
         metrics, checks = hil.check_prims(PRIMS_LOG.splitlines())
         self.assertEqual(metrics["rounds"], 2)
         self.assertEqual(metrics["notify_wake_us"], [48, 52])
-        self.assertEqual(metrics["semaphore_wake_us"], [48, 48])
+        self.assertEqual(metrics["semaphore_wake_us"], [44, 48])
         self.assertEqual(metrics["timeout_ms"], 20)
-        self.assertEqual(metrics["notify_timeout_after_us"], [19568, 19808])
+        self.assertEqual(metrics["notify_timeout_after_us"], [19808, 19808])
         self.assertEqual(metrics["timer_runs"], [100])
         self.assertEqual(metrics["timer_late_us_max"], 96)
-        self.assertEqual(len(checks), 16)
+        self.assertEqual(metrics["edge_wakes"], ["124/124"])
+        self.assertEqual(metrics["edge_now_off_after"], 0)
+        self.assertEqual(metrics["edge_boundary_mid_cut"], [7, 7])
+        self.assertEqual(len(checks), 19)
         self.assertTrue(all(checks.values()), checks)
 
     def test_prims_broken_builds(self):
@@ -366,7 +371,7 @@ class TestHilParsers(unittest.TestCase):
              "switched at once no, other bit kept yes, wake 100 us (semaphore 100 us)",
              ["notify: the woken task runs before notify returns", "notify: wake <= 64 us"]),
             # a timeout's deadline a tick late
-            ("timeout after 19568 us", "timeout after 20808 us",
+            ("timeout after 19808 us", "timeout after 20808 us",
              ["timeouts: notify and event waits give up after ms - 1 to ms"]),
             # a woken waiter read the group after `a`'s clear-on-exit instead of what was set
             ("both got the bits yes", "both got the bits no", ["events: both get the bits as they were set"]),
@@ -398,6 +403,23 @@ class TestHilParsers(unittest.TestCase):
              ["timers: exactly 100 runs of the 10 ms timer",
               "timers: a 50 ms one-shot runs once, 49-50 ms after its start",
               "timers: a start wakes the daemon to run an earlier timer on time"]),
+            # tick::cut_stretch as before the fix: a wake just before a boundary ended the
+            # period 2 ms on, and one in the stretch's last ms credited nothing
+            ("now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times",
+             "now() off after 51, by up to 19 ticks; boundary passed mid-cut 0 times",
+             ["edge: now() is right after every wake", "edge: the sweep caught a boundary passing mid-cut"]),
+            # the fix without its read-back: the counter passed the new end 7 times and ran on
+            ("now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times",
+             "now() off after 7, by up to 3 ticks; boundary passed mid-cut 0 times",
+             ["edge: now() is right after every wake", "edge: the sweep caught a boundary passing mid-cut"]),
+            # Timer3's interrupt never notified `driver`: every wait timed out, so nothing
+            # was cut either
+            ("edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; "
+             "boundary passed mid-cut 7 times",
+             "edge wakes 0 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; "
+             "boundary passed mid-cut 0 times",
+             ["edge: every interrupt wake in a stretch arrived",
+              "edge: the sweep caught a boundary passing mid-cut"]),
         ]
         for real, broken, names in cases:
             self.assertIn(real, PRIMS_LOG)
@@ -408,7 +430,7 @@ class TestHilParsers(unittest.TestCase):
         # bit, set waking only its first waiter, settle ignoring clear-on-exit).
         _, checks = hil.check_prims(PRIMS_LOG.splitlines()[:1])
         failed = [k for k, v in checks.items() if not v]
-        self.assertEqual(len(failed), 13, failed)
+        self.assertEqual(len(failed), 16, failed)
         # The checks those three were meant for, one at a time.
         for yes, no in (("other bit kept yes", "other bit kept no"),
                         ("woke a then b yes", "woke a then b no"),

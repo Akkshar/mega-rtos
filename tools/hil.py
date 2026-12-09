@@ -127,7 +127,7 @@ INVERSION = re.compile(
     r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
     r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
 )
-# The prims build's three lines per round (src/prims.rs).
+# The prims build's four lines per round (src/prims.rs).
 PRIMS_NOTIFY = re.compile(
     r"prims: notify switched at once (yes|no), other bit kept (yes|no), "
     r"wake (\d+) us \(semaphore (\d+) us\), (\d+) ms timeout after (\d+) us"
@@ -139,6 +139,10 @@ PRIMS_EVENTS = re.compile(
 PRIMS_TIMERS = re.compile(
     r"prims: timers (\d+) runs of 100, late max (\d+) us, stopped (yes|no); "
     r"one-shot once (yes|no) after (\d+) us; earlier start woke the daemon (yes|no) after (\d+) us"
+)
+PRIMS_EDGE = re.compile(
+    r"prims: edge wakes (\d+) of (\d+) in a (\d+) ms stretch, now\(\) off after (\d+), "
+    r"by up to (\d+) ticks; boundary passed mid-cut (\d+) times"
 )
 # The same line goes on with the timeout rounds (since 2026-12-08).
 TIMEOUTS = re.compile(
@@ -425,6 +429,7 @@ def check_prims(lines, gates=GATES):
     notify = [m for m in map(PRIMS_NOTIFY.search, lines) if m]
     events = [m for m in map(PRIMS_EVENTS.search, lines) if m]
     timers = [m for m in map(PRIMS_TIMERS.search, lines) if m]
+    edge = [m for m in map(PRIMS_EDGE.search, lines) if m]
     every = lambda rows, g: bool(rows) and all(m[g] == "yes" for m in rows)
     nums = lambda rows, g: [int(m[g]) for m in rows]
     span = lambda xs: [min(xs, default=None), max(xs, default=None)]
@@ -432,7 +437,7 @@ def check_prims(lines, gates=GATES):
     ms = {int(m[5]) for m in notify} | {int(m[4]) for m in events}
     ms = ms.pop() if len(ms) == 1 else None
     metrics = {
-        "rounds": min(len(notify), len(events), len(timers)),
+        "rounds": min(len(notify), len(events), len(timers), len(edge)),
         "notify_wake_us": span(nums(notify, 3)),
         "semaphore_wake_us": span(nums(notify, 4)),
         "timeout_ms": ms,
@@ -442,6 +447,10 @@ def check_prims(lines, gates=GATES):
         "timer_late_us_max": max(nums(timers, 2), default=None),
         "one_shot_after_us": span(nums(timers, 5)),
         "earlier_start_after_us": span(nums(timers, 7)),
+        "edge_wakes": sorted({f"{m[1]}/{m[2]}" for m in edge}),
+        "edge_now_off_after": max(nums(edge, 4), default=None),
+        "edge_now_off_by_ticks": max(nums(edge, 5), default=None),
+        "edge_boundary_mid_cut": span(nums(edge, 6)),
     }
     within = lambda xs, lo, hi: bool(xs) and all(lo <= x <= hi for x in xs)
     late = gates["timer_late_us"]
@@ -465,6 +474,15 @@ def check_prims(lines, gates=GATES):
         and within(nums(timers, 5), 49000, 50000 + late),
         "timers: a start wakes the daemon to run an earlier timer on time": every(timers, 6)
         and within(nums(timers, 7), 14000, 15000 + late),
+        # An interrupt wakes a task inside a tickless stretch (tick::cut_stretch): near a
+        # ms boundary, in the stretch's last ms and mid-ms. now() must then be the tick
+        # Timer3 says it is, and the sweep must have reached the case where the boundary
+        # passes while cut_stretch works, or it didn't test that.
+        "edge: every interrupt wake in a stretch arrived": bool(edge)
+        and all(int(m[1]) == int(m[2]) > 0 for m in edge),
+        "edge: now() is right after every wake": bool(edge) and metrics["edge_now_off_after"] == 0,
+        "edge: the sweep caught a boundary passing mid-cut": bool(edge)
+        and all(int(m[6]) > 0 for m in edge),
     }
     return metrics, checks
 
@@ -475,7 +493,7 @@ def main():
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
     ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow", "prims"], required=True)
-    ap.add_argument("--seconds", type=float, default=6)
+    ap.add_argument("--seconds", type=float, help="how long to read (default 6, prims 12: a round takes 2.6 s)")
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--gate", action="append", default=[], metavar="NAME=VALUE",
                     help=f"override a performance gate (repeatable): {', '.join(GATES)}")
@@ -493,7 +511,8 @@ def main():
     guard.check(args.force)
     if not args.no_flash:
         flash(args.port, args.elf)
-    lines = capture(args.port, args.baud, args.seconds, (2, KEY_BURST) if args.mode == "demo" else None)
+    seconds = args.seconds or (12 if args.mode == "prims" else 6)
+    lines = capture(args.port, args.baud, seconds, (2, KEY_BURST) if args.mode == "demo" else None)
     if args.log:
         Path(args.log).write_text("\n".join(lines) + "\n", encoding="utf-8")
 

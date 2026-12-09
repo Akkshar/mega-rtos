@@ -211,7 +211,7 @@ Each milestone ends with a number you measured, not just "it works".
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
   | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 156 µs, 26, 72 µs |
-  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; and 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)) | 48–52 µs, 96 µs |
+  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)); and 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)) | 48–52 µs, 96 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -391,10 +391,16 @@ awake time doesn't change. The flash is a second copy of the 70 pushes and pops.
 A key can arrive 80 ms into a 100 ms stretch. The woken `shell` needs the right time from `now()`,
 and from then on its 1 ms ticks for time slices and sleeps. `cut_stretch`, called by `wake_from_isr`
 before it switches, reads Timer1's counter, credits the whole milliseconds that have passed to the
-tick count, and moves the compare match to the next millisecond boundary. If that boundary is less
-than 8 counts (32 µs) away it takes the one after: a compare value the counter has already passed
-would make it run on to 65 535 and wrap, a 262 ms tick. `OFFSET` keeps the counts already credited,
-so the end of the period adds only the rest, and `stamp()` subtracts them.
+tick count, and moves the compare match to the next millisecond boundary. `OFFSET` keeps the counts
+already credited, so the end of the period adds only the rest, and `stamp()` subtracts them.
+
+The counter keeps running while `cut_stretch` works: about 60 cycles pass between reading it and
+writing OCR1A, and one count is 64. If the boundary passes in that time, the new compare value is
+already behind the counter, which then runs on to 65 535 and wraps: a 262 ms tick. So after the
+write, `cut_stretch` reads the counter again. At or below the new value, the match will come.
+Above it, the counter got there first (in CTC mode a match would have sent it back to 0), so
+`cut_stretch` credits that millisecond too and moves the compare match to the boundary after. Either
+way the woken task runs in a 1 ms period with `now()` up to date.
 
 Counting the whole milliseconds is a division by 250, and the AVR has no divide instruction. Three
 versions, timed from the receive interrupt's first instruction (D26 rising) to `shell`'s ID on
@@ -411,6 +417,77 @@ so steps of 4, 2 and 1 ms always finish the job (checked on the host for all 63 
 stepping 1 ms at a time doesn't work: LLVM recognises it and turns it back into the division. The
 transmit side takes the same path: when the UDRE interrupt wakes `shell` during a `top` print, it
 is chosen 48.5 µs after the interrupt.
+
+### `now()` behind after a cut (fixed 2026-12-10)
+
+The first `cut_stretch` avoided the race instead of checking for it, in two ways:
+
+- With the next boundary less than 8 counts (32 µs) away, it ended the period at the boundary after
+  that, 2 ms from the last tick it credited. For the millisecond in between, the woken task ran with
+  `now()` a tick behind, and a deadline it computed then came a tick early.
+- With the stretch ending within that same millisecond or two anyway, it returned without crediting
+  anything. A task woken in a 20 ms stretch's last millisecond ran with `now()` 19 ticks behind.
+
+So "tasks only ever run in 1 ms periods with `now()` up to date", which the rest of the kernel takes
+for granted, wasn't quite true. The normal images never showed it; a deliberately broken image did
+(see [Testing them](#testing-them)).
+
+**Reproducing it on the board.** The prims image got a check for it, written before the fix and
+run against the old code first. `driver` blocks with a 20 ms timeout, so idle stretches the period
+to 20 ms, and Timer3's compare B interrupt wakes it at a chosen count. Timer3 counts the same 4 µs
+steps as Timer1 (the two share a prescaler) but knows nothing of ticks, so for 2.5 ms after each wake
+`driver` compares `now()` with the tick Timer3 says it is. It starts checking 100 µs after each
+boundary, which leaves room for the tick interrupt's own latency. 124 wakes a round:
+
+- 1 to 12 counts before the boundary 2 ms in, each with the handler spinning 0 to 7 loops of
+  9 cycles before its notify. A compare match can only be set to a whole count (64 cycles); the
+  spin moves the wake to every cycle in between, so some wakes land in the 60-cycle window where
+  the boundary passes mid-cut;
+- ten points across the stretch's last millisecond;
+- the middle of every other millisecond, for the whole-millisecond arithmetic.
+
+| Build | `now()` wrong after | by up to | boundary passed mid-cut |
+|---|---|---|---|
+| before: the 32 µs margin and the early return | 51 of 124 wakes | 19 ticks | – |
+| the fix without the read-back | 7 | 3 ticks | 0 (the count is in the removed branch) |
+| **the fix** | **0** | **0** | **7 times a round** |
+
+The 51 are 41 of the 96 wakes near the boundary and all 10 in the last millisecond. Without the
+read-back, exactly 7 wakes go wrong: the ones where the counter passed the new compare value and
+ran on. hil checks three things in every round: every wake arrives, `now()` is never off, and the
+sweep reaches the mid-cut case at least once. Without that last check, the sweep could stop
+reaching the read-back and still pass. A third broken image, whose handler never notifies,
+printed 0 wakes of 124 and nothing caught mid-cut, so each of the three checks fails on at least
+one real image; the tool tests keep those lines.
+
+**Cost.** The fix is also shorter. A stretch always begins with `OFFSET` at 0 now (a cut sets the
+end only 1 ms ahead, so nothing cuts the same period twice), so there is no `OFFSET` to load, no
+margin test and no early return. In the demo's `wake_from_isr`, the code from reading `END` to the
+end of the critical section went from 151 instructions to 109, the new branch included, and the
+function saves 12 registers instead of 13. The demo's flash went down 108 bytes; the count of caught
+boundaries costs 2 bytes of RAM. The bench, bench-detail and preempt images are byte-for-byte the
+same code as before.
+
+| On the board | before | after |
+|---|---|---|
+| demo: key → `shell` running (the firmware's 4 µs stamp) | 68–72 µs | 68 µs |
+| demo: receive / transmit interrupt → `shell` chosen (analyser, median) | 65.00 / 54.25 µs | **62.50 / 50.25 µs** |
+| demo: busy; `consumer` runs after a send, usually / at worst | 1.22 %; 88 / 156 µs | the same |
+| bench: round trip min / slowest; semaphore / mutex / queue / notify + wait, cycles | 609 / 899; 47 / 70 / 90 / 100 | the same |
+| inversion: `high` waits behind the semaphore / mutex; gives up after | 22 676 / 2 184; 1 024 / 1 032 µs | the same |
+| overflow: halts at | 314 → 317 B | the same |
+| prims: notify / semaphore wake; timer late; timeouts of 20 ms | 48–52 / 48 µs; 96 µs; 19 568–19 808 µs | 48–52 / 44–48 µs; 96 µs; 19 772–19 808 µs |
+| flash / RAM: demo | 21 570 / 3 060 B | 21 462 / 3 062 B |
+
+Both UART interrupts wake `shell` through this path when the CPU was idle in a stretch, and on the
+analyser (both images in turn, two runs each: 8 keys and 40 transmit-side wakes a run) `shell` is
+chosen 2.5 µs sooner after a key and 4 µs sooner when the transmit buffer has room. (The 48.1 µs
+in the table above is from the first version, before the switch moved to its own interrupt.)
+
+The four prims lines are about 490 bytes, more than the transmit buffer holds. Some of the last
+128 were still going out while the next round timed its 50 µs wakes, and a transmit interrupt
+landing inside one made it 56–60 µs, with the old tick code as well as the new. `driver` now sleeps
+25 ms after printing, so they are out first.
 
 ### Where the stretch bookkeeping goes now
 
@@ -1149,7 +1226,8 @@ Nineteen new host tests (59 in all) cover:
 least one of them.
 
 On the board, a new image (`--features prims`, `hil --mode prims`) runs one round after another and
-prints three lines a round, which hil checks in every round:
+prints three lines a round, which hil checks in every round (a fourth, interrupt wakes inside a
+tickless stretch, came with [the tickless fix](#now-behind-after-a-cut-fixed-2026-12-10)):
 
 - **Notifications.** `driver` notifies `a` with a bit `a` doesn't wait for (it must stay blocked),
   then with the one it waits for: `a` outranks `driver`, so it must have run by the time `notify`
@@ -1176,7 +1254,7 @@ Twelve deliberately broken images, each one line different, show that every new 
 | Broken | What hil saw |
 |---|---|
 | `notify` doesn't switch to the task it woke | switched at once `no`, and the wake gate |
-| `notify_wait` clears every bit, not only its mask's | only the banner (below): 13 of 16 checks failed |
+| `notify_wait` clears every bit, not only its mask's | only the banner (below): 13 of the 16 checks then failed |
 | `set` wakes only the first waiter whose condition holds | only the banner: 13 failed |
 | `settle` ignores clear-on-exit | only the banner: 13 failed |
 | a woken waiter reads the group, not what was set | both got the bits `no` (`a`'s clear had emptied it) |
@@ -1195,15 +1273,16 @@ waits for any of `EV_B`, so its wait returned at once, every time, and it looped
 
 **A bug the no-wake build turned up.** That build also failed a check it wasn't aimed at: in some
 rounds its 20 ms notify timeout ended after 18.64–18.72 ms, a tick early. The cause is older, in
-tickless idle, and that build's timing happened to hit it. When an interrupt wakes a task within
-32 µs (`MARGIN`) of a millisecond boundary, `cut_stretch` can't end the period at that boundary,
-because the counter might pass the new compare value before the write lands. So it ends the period
-at the boundary after that, 2 ms after the last credited tick. For the millisecond in between, the
-woken task runs with `now()` one tick behind, and a deadline it computes then comes a tick early.
-An instrumented build caught it: every short wait started 1.44 ms into a cut 2 ms period, and the
-others in a plain 1 ms one. Reading the code, `cut_stretch`'s other early return (the stretch
-ends within a millisecond or two anyway) leaves `now()` behind the same way. The normal images
-haven't hit it in any run, but it breaks the `ms − 1` promise, so it is the next thing to fix.
+tickless idle, and that build's timing happened to hit it. When an interrupt woke a task within
+32 µs (`MARGIN`, since removed) of a millisecond boundary, `cut_stretch` couldn't end the period at
+that boundary, because the counter might pass the new compare value before the write landed. So it
+ended the period at the boundary after that, 2 ms after the last credited tick. For the millisecond
+in between, the woken task ran with `now()` one tick behind, and a deadline it computed then came a
+tick early. An instrumented build caught it: every short wait started 1.44 ms into a cut 2 ms
+period, and the others in a plain 1 ms one. Reading the code, `cut_stretch`'s other early return
+(the stretch ends within a millisecond or two anyway) left `now()` behind the same way. The normal
+images hadn't hit it in any run, but it broke the `ms − 1` promise. It is fixed now:
+[`now()` behind after a cut](#now-behind-after-a-cut-fixed-2026-12-10).
 
 | On the board | before | **after** |
 |---|---|---|

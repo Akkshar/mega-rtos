@@ -26,8 +26,12 @@
 //!   of the 100th, which the higher-priority daemon handles first) and stops it; times a
 //!   50 ms one-shot; and starts a 1 s one-shot, then a 15 ms one while the daemon sleeps
 //!   until the first, which only fires on time if `start` woke the daemon.
+//! - lets idle stretch the period to 20 ms and wakes itself from Timer3's compare B
+//!   interrupt at set points inside it (`edge_wakes`), 124 times, then checks `now()`
+//!   against Timer3 for 2.5 ms. Timer3 counts the same 4 µs steps as Timer1 (they share a
+//!   prescaler) but knows nothing of ticks, so it is the reference `now()` must match.
 //!
-//! and prints three lines, parsed by `tools/hil.py`; keep them in sync. The 300-odd
+//! and prints four lines, parsed by `tools/hil.py`; keep them in sync. The 300-odd
 //! bytes also overfill the UART's 128-byte buffer, so `driver` waits for room through
 //! the transmit interrupt's `notify_from_isr` every round.
 
@@ -35,10 +39,12 @@ use crate::sched::{self, event, EventGroup, Semaphore};
 use crate::tick::{self, Stamp};
 use crate::timers::{self, Timer};
 use crate::uart::Uart0;
+use arduino_hal::pac::TC3;
 use arduino_hal::prelude::*;
 use avr_device::interrupt;
 use core::cell::Cell;
 
+const DRIVER: usize = 1;
 const B: usize = 2;
 const A: usize = 3;
 
@@ -53,6 +59,15 @@ const EV_B: u32 = 1 << 1;
 const EV_A: u32 = EV_A1 | EV_B;
 const EV_NEVER: u32 = 1 << 3;
 const TIMEOUT_MS: u32 = 20;
+/// `driver`'s bit for the Timer3 interrupt's wake (`edge_wakes`).
+const N_EDGE: u32 = 1 << 3;
+/// How far ahead `driver`'s edge waits time out, so how long idle stretches the period.
+const STRETCH_MS: u32 = 20;
+/// Timer1 (and Timer3) counts in a millisecond, 4 µs each.
+const MS: u16 = 250;
+/// How long the tick interrupt gets to bring `now()` up to date after a boundary: 25
+/// counts, 100 µs. Before that, `now()` one behind is just the interrupt's latency.
+const GRACE: u16 = 25;
 
 static SEMAPHORE: Semaphore = Semaphore::new(0);
 static GROUP: EventGroup = EventGroup::new();
@@ -106,7 +121,7 @@ pub unsafe fn spawn(serial: Uart0) {
     unsafe {
         SERIAL = Some(serial);
         sched::spawn(sched::IDLE, 0, sched::idle);
-        sched::spawn(1, 1, driver);
+        sched::spawn(DRIVER, 1, driver);
         sched::spawn(B, 2, b);
         sched::spawn(A, 3, a);
         timers::spawn(4, 4);
@@ -235,6 +250,106 @@ fn software_timers() -> (u32, u32, bool, bool, u32, bool, u32) {
     (runs, TICK_LATE_US.get(), stopped, once_ok, ONCE_US.get(), near_ok, NEAR_US.get())
 }
 
+/// Timer3 compare B (vector 34). Like the UART's vectors, it raises the awake pin first;
+/// the handler switches itself off (one wake per `edge_wake`), spins EDGE_SPIN short
+/// loops and notifies `driver`, which outranks idle, so `notify_from_isr` cuts the
+/// stretch.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __vector_33() {
+    core::arch::naked_asm!("sbi 0x02, 4", "jmp {h}", h = sym on_edge);
+}
+
+/// Loops of about 8 cycles `on_edge` spins before its notify. A compare match can only
+/// be set to a whole count (64 cycles), so this is what moves the wake to every cycle in
+/// between.
+static mut EDGE_SPIN: u8 = 0;
+
+extern "avr-interrupt" fn on_edge() {
+    unsafe {
+        TC3::steal().timsk3().write(|w| w);
+        for _ in 0..EDGE_SPIN {
+            avr_device::asm::nop();
+            avr_device::asm::nop();
+            avr_device::asm::nop();
+            avr_device::asm::nop();
+        }
+        sched::notify_from_isr(DRIVER, N_EDGE);
+    }
+}
+
+/// Blocks `driver` with a STRETCH_MS timeout, so idle stretches the period, and has
+/// Timer3 wake it `at` counts after the tick the wait began on, `spin` loops late. Then
+/// watches `now()`
+/// for 2.5 ms against the tick Timer3 says it is. Returns
+/// (woken by the interrupt, the most ticks `now()` was off by at least GRACE past a
+/// boundary).
+#[inline(never)]
+fn edge_wake(at: u16, spin: u8) -> (bool, u32) {
+    // SAFETY: only this image touches Timer3's compare B; the run-time clock just reads
+    // the counter.
+    let tc3 = unsafe { TC3::steal() };
+    // Start just after a boundary, so `at` (one ms or more) is still to come.
+    sched::sleep_until(tick::now().wrapping_add(1));
+    let (start, start3) = interrupt::free(|_| (tick::stamp(), tc3.tcnt3().read().bits()));
+    let (from, into) = start.tick_after(0);
+    let after = at - into; // counts from `start` to the wake
+    interrupt::free(|_| {
+        unsafe { EDGE_SPIN = spin };
+        tc3.ocr3b().write(|w| w.set(start3.wrapping_add(after)));
+        tc3.tifr3().write(|w| w.ocf3b().set_bit()); // a match from before; 1 clears it
+        tc3.timsk3().write(|w| w.ocie3b().set_bit());
+    });
+    let woken = sched::notify_wait_until(N_EDGE, from.wrapping_add(STRETCH_MS)).is_some();
+    let mut worst = 0;
+    loop {
+        let (now, t3) = interrupt::free(|_| (tick::now(), tc3.tcnt3().read().bits()));
+        let since = t3.wrapping_sub(start3);
+        let (tick, into) = start.tick_after(since);
+        if into >= GRACE {
+            worst = worst.max((tick.wrapping_sub(now) as i32).unsigned_abs());
+        }
+        if since >= after + 10 * MS / 4 {
+            break;
+        }
+    }
+    interrupt::free(|_| tc3.timsk3().write(|w| w)); // if it never fired
+    (woken, worst)
+}
+
+/// `driver`'s edge-wake part: (wakes tried, wakes that came, wakes after which `now()`
+/// was off, the most ticks it was off by, times `tick::cut_stretch` saw the boundary
+/// pass while it worked).
+#[inline(never)]
+fn edge_wakes() -> (u8, u8, u8, u32, u16) {
+    let caught = tick::boundaries_caught();
+    let (mut tried, mut woken, mut off, mut worst) = (0, 0, 0, 0);
+    let mut wake = |at: u16, spin: u8| {
+        let (w, by) = edge_wake(at, spin);
+        tried += 1;
+        woken += w as u8;
+        off += (by != 0) as u8;
+        worst = worst.max(by);
+    };
+    // 1 to 12 counts (4 to 48 µs) before the boundary 2 ms in, each 0 to 7 spins late:
+    // the handler reaches `tick::cut_stretch` at every cycle near the boundary, the hard
+    // case for it.
+    for early in 1..=12 {
+        for spin in 0..8 {
+            wake(2 * MS - early, spin);
+        }
+    }
+    // Across the stretch's last ms, where the period ends at the next boundary anyway.
+    for k in 0..10 {
+        wake(19 * MS + k * MS / 10, 0);
+    }
+    // The middle of every other ms, for the whole-ms arithmetic.
+    for ms in 1..19 {
+        wake(ms * MS + MS / 2, 0);
+    }
+    (tried, woken, off, worst, tick::boundaries_caught().wrapping_sub(caught))
+}
+
 extern "C" fn driver() -> ! {
     // SAFETY: only this task prints.
     let serial = unsafe { (*&raw mut SERIAL).as_mut() }.unwrap();
@@ -243,6 +358,7 @@ extern "C" fn driver() -> ! {
         let (at_once, kept, notify_us, semaphore_us, n_timeout) = notifications();
         let (both, got, cleared, e_timeout) = events();
         let (runs, late, stopped, once, once_us, near, near_us) = software_timers();
+        let (tried, woken, off, worst, caught) = edge_wakes();
         ufmt::uwriteln!(
             serial,
             "prims: notify switched at once {}, other bit kept {}, wake {} us (semaphore {} us), {} ms timeout after {} us",
@@ -261,5 +377,14 @@ extern "C" fn driver() -> ! {
             runs, late, yes(stopped), yes(once), once_us, yes(near), near_us
         )
         .unwrap_infallible();
+        ufmt::uwriteln!(
+            serial,
+            "prims: edge wakes {} of {} in a {} ms stretch, now() off after {}, by up to {} ticks; boundary passed mid-cut {} times",
+            woken, tried, STRETCH_MS, off, worst, caught
+        )
+        .unwrap_infallible();
+        // Up to 128 bytes are still queued: let them go (22 ms at 57 600 baud), or the
+        // transmit interrupt lands in the next round's 50 µs wake timings.
+        sched::sleep_until(tick::now().wrapping_add(25));
     }
 }
