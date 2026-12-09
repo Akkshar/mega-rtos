@@ -150,6 +150,11 @@ pub fn stretch_until(wake: u32) {
 /// stretched period: credits the whole milliseconds that have passed, so `now()` is
 /// right for the woken task, and moves the period's end to the next millisecond, so it
 /// gets its 1 ms ticks from then on. Interrupts are off.
+///
+/// Inlined into each of its callers (`sched::wake_from_isr`, `sched::notify_from_isr`):
+/// as a call of its own it saves its own registers, and the receive interrupt's wake
+/// was 1.4 us slower that way (README, "Sending to a queue from an interrupt").
+#[inline(always)]
 pub fn cut_stretch() {
     interrupt::free(|cs| {
         let end = END.borrow(cs).get();
@@ -227,6 +232,15 @@ pub struct Stamp {
 }
 
 const US_PER_COUNT: u32 = 1_000_000 * PRESCALER / F_CPU; // 4
+
+impl Stamp {
+    /// The moment tick `t` began (when `now()` became `t`), for timing how late
+    /// something due at `t` ran.
+    #[allow(dead_code)]
+    pub fn of_tick(t: u32) -> Stamp {
+        Stamp { ticks: t, counts: 0 }
+    }
+}
 
 pub fn stamp() -> Stamp {
     interrupt::free(|cs| {

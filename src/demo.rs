@@ -1,11 +1,11 @@
-//! The demo: six tasks exercising priorities, sleep, a mutex, a message queue and the
-//! interrupt-driven UART.
+//! The demo: six tasks exercising priorities, sleep, a mutex, a message queue, a
+//! software timer and the interrupt-driven UART (whose writers wait on a notification).
 //!
 //! | id | task     | prio | does                                                   |
 //! |----|----------|------|--------------------------------------------------------|
 //! | 0  | idle     | 0    | sleeps the CPU when nothing else is Ready              |
 //! | 1  | report   | 1    | once a second: CPU load, switches, interrupts, stacks  |
-//! | 2  | blink    | 2    | toggles the LED every 250 ms                           |
+//! | 2  | timers   | 2    | the timer daemon: `blink` toggles the LED every 250 ms |
 //! | 3  | consumer | 2    | receives EVENTS: checks the order, times the wake-up   |
 //! | 4  | producer | 3    | every 100 ms sends a timestamped event; once a second  |
 //! |    |          |      | a burst of BURST instead, more than EVENTS holds       |
@@ -16,13 +16,16 @@
 //! runs at priority 2. The line formats are parsed by `tools/hil.py`; keep them in sync.
 
 use crate::sched::{self, Queue, State, TASKS};
+use crate::timers::{self, Timer};
 use crate::{led::Led, tick, uart, uart::Uart0};
+
+static BLINK: Timer = Timer::new(0, blink);
 use arduino_hal::prelude::*;
 use ufmt::{uDisplay, uWrite, uwrite, uwriteln, Formatter};
 
-const NAMES: [&str; TASKS] = ["idle", "report", "blink", "consumer", "producer", "shell"];
+const NAMES: [&str; TASKS] = ["idle", "report", "timers", "consumer", "producer", "shell"];
 
-// `blink` takes the LED once; the UART stays here, shared through SERIAL_LOCK.
+// Only `blink` uses the LED; the UART stays here, shared through SERIAL_LOCK.
 static mut LED: Option<Led> = None;
 static mut SERIAL: Option<Uart0> = None;
 static SERIAL_LOCK: sched::Mutex = sched::Mutex::new();
@@ -52,7 +55,10 @@ pub unsafe fn spawn(led: Led, serial: Uart0) {
         SERIAL = Some(serial);
         sched::spawn(sched::IDLE, 0, sched::idle);
         sched::spawn(1, 1, report);
-        sched::spawn(2, 2, blink);
+        timers::spawn(2, 2);
+        // At 250 ms, 500 ms, ...: the timeline `producer` uses, so the LED and the
+        // events keep their phase to each other.
+        BLINK.start_at(250, 250);
         sched::spawn(3, 2, consumer);
         sched::spawn(4, 3, producer);
         sched::spawn(5, 2, shell);
@@ -67,22 +73,19 @@ fn with_serial(f: impl FnOnce(&mut Uart0)) {
     SERIAL_LOCK.unlock();
 }
 
-extern "C" fn blink() -> ! {
-    // SAFETY: only this task ever takes LED.
-    let mut led = unsafe { (*&raw mut LED).take() }.unwrap();
-    let mut deadline: u32 = 0; // on the timeline `producer` uses
-    loop {
-        deadline = deadline.wrapping_add(250);
-        sched::sleep_until(deadline);
-        led.toggle();
-    }
+/// The blink timer's callback, in the timer daemon. Until the daemon, `blink` was a task
+/// of its own that slept until each 250 ms mark: a 320 B stack to toggle a pin.
+fn blink() {
+    // SAFETY: only this callback touches LED once the scheduler runs, and callbacks run
+    // one at a time.
+    unsafe { (*&raw mut LED).as_mut() }.unwrap().toggle();
 }
 
 extern "C" fn producer() -> ! {
-    // Deadlines count from boot, as `blink`'s do, so the two wake on the same tick every
-    // 500 ms. `blink` shares `consumer`'s priority and comes first in `pick`'s scan, so
-    // on those ticks `consumer` also waits for `blink` to run: about 40 us more, and the
-    // demo's worst wake latency. Counting from each task's start instead made that
+    // Deadlines count from boot, as the blink timer's do, so this and the timer daemon
+    // wake on the same tick every 500 ms. The daemon shares `consumer`'s priority and
+    // comes first in `pick`'s scan, so on those ticks `consumer` also waits for the
+    // daemon to run `blink`: the demo's worst wake latency. Counting from each task's start instead made that
     // happen or not by accident, depending on whether a tick boundary fell between the
     // two tasks' first runs.
     let mut deadline: u32 = 0;
@@ -188,7 +191,7 @@ extern "C" fn report() -> ! {
         with_serial(|s| {
             uwriteln!(
                 s,
-                "t={} ms  busy {}%  switches/s={}  ticks/s={}  uart irq/s={}  stack: idle {} report {} blink {} consumer {} producer {} shell {} B",
+                "t={} ms  busy {}%  switches/s={}  ticks/s={}  uart irq/s={}  stack: idle {} report {} timers {} consumer {} producer {} shell {} B",
                 t,
                 hundredths(busy.wrapping_sub(last_busy), t.wrapping_sub(last_t)),
                 switches.wrapping_sub(last_switches),

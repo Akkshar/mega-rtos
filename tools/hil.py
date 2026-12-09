@@ -5,6 +5,7 @@
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
     uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-overflow.elf --mode overflow
+    uv run --with pyserial python tools/hil.py --elf target/fw/mega-rtos-prims.elf --mode prims
 
 Prints a JSON summary of the parsed metrics and exits 0 if every check passes,
 1 if one fails, 2 if flashing or the serial port failed, 3 if guard.py refused.
@@ -56,9 +57,14 @@ GATES = {
     "mutex_cycles": 90,
     # bench: uncontended queue send + receive of a 2-byte item, 90 now (91 before timeouts).
     "queue_cycles": 110,
-    # demo: consumer's worst wake-up after the producer's send, 124 us now: on the ticks
-    # `blink` (same priority, runs first) wakes on too. 80 us on the others.
-    "wake_latency_us": 150,
+    # bench: a task notifying itself and taking the bit, 100 now: twice a semaphore's
+    # take + give, since both halves index the task's 4-byte bits and mask.
+    "notify_cycles": 120,
+    # demo: consumer's worst wake-up after the producer's send, 156 us now: on the ticks
+    # the timer daemon (same priority, runs first) wakes on too to run `blink`. 88 us on
+    # the others. 124 us while `blink` was a task that slept: the daemon scans its table
+    # twice and waits on a notification with a deadline (168 us with three scans).
+    "wake_latency_us": 180,
     # demo: the receive interrupt that `t` raises -> the shell running, 72 us now (68 before
     # timeouts, 64 before the receive queue: one 4 us step of the stamp each). The
     # interrupt asks for the switch through INT6; without it the shell would wait for
@@ -80,6 +86,13 @@ GATES = {
     # (semaphore) and 1 032 us (mutex) now: the deadline tick, undoing the wait, the
     # switch back to high.
     "timeout_us_max": 1100,
+    # prims: a notify to a higher-priority waiting task -> that task running, 48-52 us
+    # now (a semaphore give, the same way: 48 us).
+    "notify_wake_us": 64,
+    # prims: the timer daemon (above every other task) running a 10 ms timer's callback,
+    # after the tick it expired on: 96 us now, on every run (the tick that ends idle's
+    # stretched period undoes the daemon's timed wait, the switch, the table's scan).
+    "timer_late_us": 120,
 }
 
 # Every image prints this first (src/main.rs). Two in one capture mean the board
@@ -88,10 +101,11 @@ GATES = {
 # ("0 tasks, 161 ms slices, UART 16842751 baud"), so only the fixed text is matched.
 BANNER = re.compile(r"\d+ tasks, \d+ ms slices")
 
-TASK_NAMES = ["idle", "report", "blink", "consumer", "producer", "shell"]
+# Task 2 was `blink` until the timer daemon took over its LED (2026-12-09).
+TASK_NAMES = ["idle", "report", "timers", "consumer", "producer", "shell"]
 REPORT = re.compile(
     r"t=(\d+) ms\s+busy (\d+)\.(\d\d)%\s+switches/s=(\d+)\s+ticks/s=(\d+)\s+uart irq/s=(\d+)\s+"
-    r"stack: idle (\d+) report (\d+) blink (\d+) consumer (\d+) producer (\d+) shell (\d+) B"
+    r"stack: idle (\d+) report (\d+) (?:blink|timers) (\d+) consumer (\d+) producer (\d+) shell (\d+) B"
 )
 TOP = re.compile(r"top: t=(\d+) ms, CPU over the last (\d+) ms")
 TOP_ROW = re.compile(r"^\s+(\d) (\w+)\s+(\d+) (\w+)\s+(\d+)\.(\d\d)\s+(\d+) B$")
@@ -101,16 +115,30 @@ EVENT = re.compile(
     r"event (\d+): woke (\d+) us after send \(worst (\d+) us\), (\d+) in bursts, (\d+) out of sequence"
 )
 BENCH = re.compile(r"bench: yield round trip min (\d+) avg (\d+) max (\d+) cycles")
-# Before the queue (2026-12-08) the line ended after the mutex; the tests replay such logs.
+# Before the queue (2026-12-08) the line ended after the mutex, and before task
+# notifications (2026-12-09) after the queue; the tests replay such logs.
 LOCKS = re.compile(
     r"bench: uncontended semaphore take\+give min (\d+), mutex lock\+unlock min (\d+)"
-    r"(?:, queue send\+receive min (\d+))? cycles"
+    r"(?:, queue send\+receive min (\d+))?(?:, notify\+wait min (\d+))? cycles"
 )
 OVERFLOW = re.compile(r"stack overflow: task (\d+) wrote into the last (\d+) bytes of its (\d+) B stack")
 DIVE = re.compile(r"overflow test: (\d+) levels deep, stack (\d+) B")
 INVERSION = re.compile(
     r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
     r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
+)
+# The prims build's three lines per round (src/prims.rs).
+PRIMS_NOTIFY = re.compile(
+    r"prims: notify switched at once (yes|no), other bit kept (yes|no), "
+    r"wake (\d+) us \(semaphore (\d+) us\), (\d+) ms timeout after (\d+) us"
+)
+PRIMS_EVENTS = re.compile(
+    r"prims: events one set woke a then b (yes|no), both got the bits (yes|no), "
+    r"cleared on exit (yes|no), (\d+) ms timeout after (\d+) us"
+)
+PRIMS_TIMERS = re.compile(
+    r"prims: timers (\d+) runs of 100, late max (\d+) us, stopped (yes|no); "
+    r"one-shot once (yes|no) after (\d+) us; earlier start woke the daemon (yes|no) after (\d+) us"
 )
 # The same line goes on with the timeout rounds (since 2026-12-08).
 TIMEOUTS = re.compile(
@@ -267,6 +295,7 @@ def check_bench(lines, gates=GATES):
     mins, maxes = [int(m[1]) for m in rows], [int(m[3]) for m in rows]
     sems, mutexes = [int(m[1]) for m in locks], [int(m[2]) for m in locks]
     queues = [int(m[3]) for m in locks if m[3]]
+    notifies = [int(m[4]) for m in locks if m[4]]
     metrics = {
         "rounds_reported": len(rows),
         "round_trip_cycles_min": min(mins, default=None),
@@ -277,6 +306,7 @@ def check_bench(lines, gates=GATES):
         "semaphore_take_give_cycles_min": min(sems, default=None),
         "mutex_lock_unlock_cycles_min": min(mutexes, default=None),
         "queue_send_receive_cycles_min": min(queues, default=None),
+        "notify_wait_cycles_min": min(notifies, default=None),
     }
     g = gates
     checks = {
@@ -292,6 +322,8 @@ def check_bench(lines, gates=GATES):
         and min(mutexes) <= g["mutex_cycles"],
         f"queue send+receive <= {g['queue_cycles']} cycles": bool(queues)
         and min(queues) <= g["queue_cycles"],
+        f"notify+wait <= {g['notify_cycles']} cycles": bool(notifies)
+        and min(notifies) <= g["notify_cycles"],
     }
     return metrics, checks
 
@@ -385,12 +417,64 @@ def check_inversion(lines, gates=GATES):
     return metrics, checks
 
 
+def check_prims(lines, gates=GATES):
+    """The prims build runs one round after another of task notifications, event groups
+    and software timers (src/prims.rs) and prints a line on each. Every round must pass:
+    a wake that doesn't switch at once, a lost bit or a late timer is a bug whenever it
+    happens."""
+    notify = [m for m in map(PRIMS_NOTIFY.search, lines) if m]
+    events = [m for m in map(PRIMS_EVENTS.search, lines) if m]
+    timers = [m for m in map(PRIMS_TIMERS.search, lines) if m]
+    every = lambda rows, g: bool(rows) and all(m[g] == "yes" for m in rows)
+    nums = lambda rows, g: [int(m[g]) for m in rows]
+    span = lambda xs: [min(xs, default=None), max(xs, default=None)]
+    timeouts = nums(notify, 6) + nums(events, 5)
+    ms = {int(m[5]) for m in notify} | {int(m[4]) for m in events}
+    ms = ms.pop() if len(ms) == 1 else None
+    metrics = {
+        "rounds": min(len(notify), len(events), len(timers)),
+        "notify_wake_us": span(nums(notify, 3)),
+        "semaphore_wake_us": span(nums(notify, 4)),
+        "timeout_ms": ms,
+        "notify_timeout_after_us": span(nums(notify, 6)),
+        "event_timeout_after_us": span(nums(events, 5)),
+        "timer_runs": sorted(set(nums(timers, 1))),
+        "timer_late_us_max": max(nums(timers, 2), default=None),
+        "one_shot_after_us": span(nums(timers, 5)),
+        "earlier_start_after_us": span(nums(timers, 7)),
+    }
+    within = lambda xs, lo, hi: bool(xs) and all(lo <= x <= hi for x in xs)
+    late = gates["timer_late_us"]
+    checks = {
+        **booted(lines, "prims"),
+        "at least 2 rounds": metrics["rounds"] >= 2,
+        "notify: the woken task runs before notify returns": every(notify, 1),
+        "notify: a bit nobody waits for stays set": every(notify, 2),
+        f"notify: wake <= {gates['notify_wake_us']} us": bool(notify)
+        and metrics["notify_wake_us"][1] <= gates["notify_wake_us"],
+        # `deadline`: a wait of ms milliseconds lasts between ms - 1 and ms.
+        "timeouts: notify and event waits give up after ms - 1 to ms": ms is not None
+        and within(timeouts, ms * 1000 - 1000, ms * 1000 + 100),
+        "events: one set wakes the all-bits and the any-bit waiter": every(events, 1),
+        "events: both get the bits as they were set": every(events, 2),
+        "events: clear on exit leaves the group empty": every(events, 3),
+        "timers: exactly 100 runs of the 10 ms timer": metrics["timer_runs"] == [100],
+        f"timers: late <= {late} us": bool(timers) and metrics["timer_late_us_max"] <= late,
+        "timers: a stopped timer stays stopped": every(timers, 3),
+        "timers: a 50 ms one-shot runs once, 49-50 ms after its start": every(timers, 4)
+        and within(nums(timers, 5), 49000, 50000 + late),
+        "timers: a start wakes the daemon to run an earlier timer on time": every(timers, 6)
+        and within(nums(timers, 7), 14000, 15000 + late),
+    }
+    return metrics, checks
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default=os.environ.get("MEGA_PORT", "COM3"))
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
-    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow"], required=True)
+    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow", "prims"], required=True)
     ap.add_argument("--seconds", type=float, default=6)
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--gate", action="append", default=[], metavar="NAME=VALUE",
@@ -421,6 +505,8 @@ def main():
         metrics, checks = check_inversion(lines, gates)
     elif args.mode == "overflow":
         metrics, checks = check_overflow(lines)
+    elif args.mode == "prims":
+        metrics, checks = check_prims(lines, gates)
     else:
         metrics, checks = check_preempt(lines)
 

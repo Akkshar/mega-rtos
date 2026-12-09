@@ -1,7 +1,8 @@
 //! mega-rtos's scheduling decisions as plain code over plain data: which task runs next,
 //! the sorted list of sleepers, wait channels, semaphore counts, mutex ownership with
-//! priority inheritance, message queues (with a send for interrupt handlers), and
-//! deadlines on every blocking call.
+//! priority inheritance, message queues (with a send for interrupt handlers), deadlines
+//! on every blocking call, task notifications, event groups and software timers'
+//! bookkeeping (`timers`).
 //! Nothing here touches registers, interrupts or stacks, so it builds and is unit-tested
 //! on a PC (`cargo test`, see the README).
 //!
@@ -19,6 +20,9 @@ use core::cell::UnsafeCell;
 use core::hint::assert_unchecked;
 use core::mem::MaybeUninit;
 use core::ptr::null;
+
+pub mod timers;
+pub use timers::{Due, Timers};
 
 /// Ends the sleeper list; an unowned mutex's owner.
 pub const NONE: usize = usize::MAX;
@@ -91,6 +95,24 @@ pub struct Sched<const N: usize> {
     /// sleeper list too, and whichever comes first takes it off both: a wake-up cancels
     /// the deadline (`cancel_timeout`), and the deadline undoes the wait (`time_out`).
     pub timed: [bool; N],
+    /// Each task's notification bits: set by `notify`, taken (and cleared) by the task's
+    /// own `notify_wait`. FreeRTOS's notification value, used with `eSetBits`.
+    pub notify_bits: [u32; N],
+    /// The bits a task blocked in `notify_wait` or `wait_bits` waits for. One array serves
+    /// both: a task waits for one thing at a time, and each reads it only for the tasks
+    /// it knows wait on it (`notify_waiting`, an event group's channel).
+    pub wait_mask: [u32; N],
+    /// For a task in `wait_bits`: `event::ALL` and `event::CLEAR` as it asked, plus
+    /// `GOT` once `set_bits` has woken it with its result in `wait_got`.
+    pub wait_flags: [u8; N],
+    /// The event group's bits when the task's condition held, before any clearing:
+    /// what `wait_bits` returns once the task runs again. The bits may have changed by
+    /// then (FreeRTOS keeps the same value for the same reason).
+    pub wait_got: [u32; N],
+    /// 1 while the task waits in `notify_wait`, else 0. A waiter count with at most one
+    /// waiter, so that, like every object's, its address is the wait channel and a
+    /// timeout can take the task out of it (`time_out`).
+    pub notify_waiting: [u8; N],
 }
 
 impl<const N: usize> Sched<N> {
@@ -107,6 +129,11 @@ impl<const N: usize> Sched<N> {
             next_sleeper: [NONE; N],
             next_wake: FAR,
             timed: [false; N],
+            notify_bits: [0; N],
+            wait_mask: [0; N],
+            notify_waiting: [0; N],
+            wait_flags: [0; N],
+            wait_got: [0; N],
         }
     }
 
@@ -756,6 +783,232 @@ impl<const N: usize> Sched<N> {
         self.wake(chan, interrupted)
     }
 
+    /// Sets `bits` in task `t`'s notification bits (FreeRTOS's `xTaskNotify` with
+    /// `eSetBits`). If `t` is waiting for any of them, it becomes Ready. That takes no scan
+    /// over the tasks: a notification is addressed to one task, which is what makes it
+    /// cheaper than a semaphore. True if `t` outranks the current task.
+    ///
+    /// # Safety
+    /// `current` must be a task id; `t` must be one.
+    #[inline(always)]
+    pub unsafe fn notify(&mut self, t: usize, bits: u32) -> bool {
+        unsafe { self.notify_at(t, bits, self.current_prio()) }
+    }
+
+    /// `notify` for interrupt handlers (FreeRTOS's `xTaskNotifyFromISR`): true if `t`
+    /// outranks the task the interrupt landed in, so the handler should ask for a switch.
+    /// Never before the first switch, as with `wake_from_isr`.
+    ///
+    /// # Safety
+    /// `t` must be a task id.
+    #[inline(always)]
+    pub unsafe fn notify_from_isr(&mut self, t: usize, bits: u32) -> bool {
+        let interrupted = if self.current < N { self.prio[self.current] } else { u8::MAX };
+        unsafe { self.notify_at(t, bits, interrupted) }
+    }
+
+    /// # Safety
+    /// `t` must be a task id.
+    #[inline(always)]
+    unsafe fn notify_at(&mut self, t: usize, bits: u32, prio: u8) -> bool {
+        unsafe { assert_unchecked(t < N) };
+        self.notify_bits[t] |= bits;
+        if self.notify_waiting[t] == 0 || self.notify_bits[t] & self.wait_mask[t] == 0 {
+            return false;
+        }
+        self.notify_waiting[t] = 0;
+        self.state[t] = State::Ready;
+        self.waiting_on[t] = null();
+        if self.timed[t] {
+            unsafe { self.cancel_timeout(t) };
+        }
+        self.prio[t] > prio
+    }
+
+    /// The current task takes the bits of `mask` that are set in its notification bits and
+    /// clears them (`Some`, never 0). Bits outside `mask` stay set for a later wait. With
+    /// none of them set, it blocks until a notify sets one (`None`): the caller switches
+    /// away and calls again. FreeRTOS's `xTaskNotifyWait` clears on exit too, but it
+    /// returns on any notification; waiting for a mask lets two users of one task's bits
+    /// (a driver and the application) leave each other's bits alone.
+    ///
+    /// # Safety
+    /// `current` must be a task id. `mask` must not be 0: nothing could end the wait.
+    #[inline(always)]
+    pub unsafe fn notify_wait(&mut self, mask: u32) -> Option<u32> {
+        let me = self.current;
+        unsafe { assert_unchecked(me < N) };
+        debug_assert!(mask != 0, "a wait for no bits never ends");
+        let got = self.notify_bits[me] & mask;
+        if got != 0 {
+            self.notify_bits[me] &= !got;
+            return Some(got);
+        }
+        self.wait_mask[me] = mask;
+        self.notify_waiting[me] = 1;
+        unsafe { self.block(self.notify_chan(me)) };
+        None
+    }
+
+    /// `notify_wait` with a deadline: `Done(bits)`, `TimedOut` if none of `mask` is set
+    /// and tick `deadline` has come at tick `now`, or `Waiting` until a notify or the
+    /// deadline, whichever is first.
+    ///
+    /// # Safety
+    /// As for `notify_wait`.
+    #[inline(always)]
+    pub unsafe fn notify_wait_until(&mut self, mask: u32, deadline: u32, now: u32) -> Timed<u32> {
+        let me = self.current;
+        unsafe { assert_unchecked(me < N) };
+        debug_assert!(mask != 0, "a wait for no bits never ends");
+        let got = self.notify_bits[me] & mask;
+        if got != 0 {
+            self.notify_bits[me] &= !got;
+            return Timed::Done(got);
+        }
+        if passed(now, deadline) {
+            return Timed::TimedOut;
+        }
+        self.wait_mask[me] = mask;
+        self.notify_waiting[me] = 1;
+        unsafe { self.block_until(self.notify_chan(me), deadline) };
+        Timed::Waiting
+    }
+
+    /// Task `t`'s wait channel for its notifications: the address of its `notify_waiting`.
+    pub fn notify_chan(&self, t: usize) -> *const () {
+        &self.notify_waiting[t] as *const u8 as *const ()
+    }
+
+    /// Sets `bits` in `g` (FreeRTOS's `xEventGroupSetBits`) and wakes every waiter whose
+    /// condition now holds. True if one of them outranks the current task. With nobody
+    /// waiting that is all; otherwise `settle` scans the tasks.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and nothing else may touch `g` meanwhile.
+    #[inline(always)]
+    pub unsafe fn set_bits(&mut self, g: &EventGroup, bits: u32) -> bool {
+        unsafe {
+            *g.bits.get() |= bits;
+            if *g.waiters.get() == 0 {
+                return false;
+            }
+            self.settle(g)
+        }
+    }
+
+    /// Wakes each task waiting on `g` whose condition holds for `g`'s bits, giving it
+    /// those bits (`wait_got`), and only then clears the bits of the woken waiters that
+    /// asked for `event::CLEAR`. So two such waiters for the same bit both get it, as in
+    /// FreeRTOS: each task's condition is judged against the bits as they were set.
+    ///
+    /// # Safety
+    /// As for `set_bits`.
+    unsafe fn settle(&mut self, g: &EventGroup) -> bool {
+        let chan = g.chan();
+        let bits = unsafe { *g.bits.get() };
+        let me = unsafe { self.current_prio() };
+        let mut clear = 0;
+        let mut outranked = false;
+        for t in 0..N {
+            if self.state[t] != State::Blocked || self.waiting_on[t] != chan {
+                continue;
+            }
+            let (mask, flags) = (self.wait_mask[t], self.wait_flags[t]);
+            if !event::met(bits, mask, flags) {
+                continue;
+            }
+            if flags & event::CLEAR != 0 {
+                clear |= mask;
+            }
+            self.wait_got[t] = bits;
+            self.wait_flags[t] = flags | event::GOT;
+            self.state[t] = State::Ready;
+            self.waiting_on[t] = null();
+            unsafe { *g.waiters.get() -= 1 };
+            if self.timed[t] {
+                unsafe { self.cancel_timeout(t) };
+            }
+            outranked |= self.prio[t] > me;
+        }
+        unsafe { *g.bits.get() = bits & !clear };
+        outranked
+    }
+
+    /// The current task waits until `g`'s bits meet its condition: any bit of `mask`, or
+    /// all of them with `event::ALL` (FreeRTOS's `xEventGroupWaitBits`). `Some(bits)`
+    /// with the group's bits when it held (before clearing); with `event::CLEAR` the
+    /// bits of `mask` are cleared then. Otherwise it blocks on `g` and counts itself as a
+    /// waiter (`None`): the caller switches away and calls again with the same arguments,
+    /// and gets what `set_bits` saved for it.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and nothing else may touch `g` meanwhile. `mask`
+    /// must not be 0.
+    #[inline(always)]
+    pub unsafe fn wait_bits(&mut self, g: &EventGroup, mask: u32, flags: u8) -> Option<u32> {
+        let me = self.current;
+        unsafe { assert_unchecked(me < N) };
+        if let Some(bits) = unsafe { self.bits_now(g, mask, flags) } {
+            return Some(bits);
+        }
+        self.wait_mask[me] = mask;
+        self.wait_flags[me] = flags;
+        unsafe {
+            *g.waiters.get() += 1;
+            self.block(g.chan());
+        }
+        None
+    }
+
+    /// `wait_bits` with a deadline: `Done(bits)`, `TimedOut` once tick `deadline` has come
+    /// at tick `now` without the condition holding, or `Waiting`.
+    ///
+    /// # Safety
+    /// As for `wait_bits`.
+    #[inline(always)]
+    pub unsafe fn wait_bits_until(&mut self, g: &EventGroup, mask: u32, flags: u8, deadline: u32, now: u32) -> Timed<u32> {
+        let me = self.current;
+        unsafe { assert_unchecked(me < N) };
+        if let Some(bits) = unsafe { self.bits_now(g, mask, flags) } {
+            return Timed::Done(bits);
+        }
+        if passed(now, deadline) {
+            return Timed::TimedOut;
+        }
+        self.wait_mask[me] = mask;
+        self.wait_flags[me] = flags;
+        unsafe {
+            *g.waiters.get() += 1;
+            self.block_until(g.chan(), deadline);
+        }
+        Timed::Waiting
+    }
+
+    /// For `wait_bits`: what `set_bits` saved for the current task, or `g`'s bits if they
+    /// meet its condition now (clearing `mask` with `event::CLEAR`), or None.
+    ///
+    /// # Safety
+    /// `current` must be a task id.
+    #[inline(always)]
+    unsafe fn bits_now(&mut self, g: &EventGroup, mask: u32, flags: u8) -> Option<u32> {
+        let me = self.current;
+        unsafe { assert_unchecked(me < N) };
+        debug_assert!(mask != 0, "a wait for no bits never ends");
+        if self.wait_flags[me] & event::GOT != 0 {
+            self.wait_flags[me] = 0;
+            return Some(self.wait_got[me]);
+        }
+        let bits = unsafe { *g.bits.get() };
+        if !event::met(bits, mask, flags) {
+            return None;
+        }
+        if flags & event::CLEAR != 0 {
+            unsafe { *g.bits.get() = bits & !mask };
+        }
+        Some(bits)
+    }
+
     /// Wakes the tasks counted in `waiters`, which are blocked on the counter's own
     /// address, and sets the count back to 0, as `give` does. With nobody counted it
     /// skips the scan over the tasks. True if a woken task outranks the current one.
@@ -775,6 +1028,78 @@ impl<const N: usize> Sched<N> {
 }
 
 impl<const N: usize> Default for Sched<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Flags for [`Sched::wait_bits`].
+pub mod event {
+    /// Wait for all the bits of the mask, not just one of them.
+    pub const ALL: u8 = 1;
+    /// Clear the bits of the mask once the wait is over (FreeRTOS's `xClearOnExit`).
+    pub const CLEAR: u8 = 2;
+    /// Kernel-internal: `set_bits` has woken the task and saved its result.
+    pub(crate) const GOT: u8 = 4;
+
+    /// Whether `bits` meet a wait for `mask` with `flags`.
+    #[inline(always)]
+    pub(crate) fn met(bits: u32, mask: u32, flags: u8) -> bool {
+        if flags & ALL != 0 { bits & mask == mask } else { bits & mask != 0 }
+    }
+}
+
+/// An event group: 32 bits that tasks set, clear and wait for, and its waiter count
+/// (FreeRTOS's event groups, which keep 24 bits for the application). Where a semaphore
+/// counts, these are flags: setting one twice is setting it once, and a set can wake
+/// several tasks waiting for different things. [`Sched::set_bits`] and
+/// [`Sched::wait_bits`] do the waking and waiting.
+pub struct EventGroup {
+    bits: UnsafeCell<u32>,
+    waiters: UnsafeCell<u8>,
+}
+
+// SAFETY: both fields are only touched with interrupts off (the `unsafe` methods say so).
+unsafe impl Sync for EventGroup {}
+
+impl EventGroup {
+    pub const fn new() -> Self {
+        EventGroup { bits: UnsafeCell::new(0), waiters: UnsafeCell::new(0) }
+    }
+
+    /// Its wait channel: the address of its waiter count (see `Sched::block_until`).
+    pub fn chan(&self) -> *const () {
+        self.waiters.get() as *const ()
+    }
+
+    /// Clears `bits` and returns the bits as they were (FreeRTOS's
+    /// `xEventGroupClearBits`). Clearing wakes nobody, so it needs no `Sched`.
+    ///
+    /// # Safety
+    /// Nothing else may touch the bits meanwhile (on the AVR: interrupts off).
+    #[inline(always)]
+    pub unsafe fn clear(&self, bits: u32) -> u32 {
+        unsafe {
+            let was = *self.bits.get();
+            *self.bits.get() = was & !bits;
+            was
+        }
+    }
+
+    /// # Safety
+    /// As for `clear`.
+    pub unsafe fn bits(&self) -> u32 {
+        unsafe { *self.bits.get() }
+    }
+
+    /// # Safety
+    /// As for `clear`.
+    pub unsafe fn waiters(&self) -> u8 {
+        unsafe { *self.waiters.get() }
+    }
+}
+
+impl Default for EventGroup {
     fn default() -> Self {
         Self::new()
     }

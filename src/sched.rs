@@ -94,6 +94,8 @@ use core::arch::{asm, naked_asm};
 use core::ptr::{addr_of, null};
 use kernel::{Sched, Timed};
 pub use kernel::State;
+#[cfg_attr(not(feature = "prims"), allow(unused_imports))]
+pub use kernel::event;
 
 /// Each task's stack. Besides the task's own use, it has to hold whatever an interrupt
 /// pushes on top: the full frame the tick or INT6 saves (~60 B with `next_task`), or a
@@ -103,12 +105,15 @@ pub const STACK_SIZE: usize = 320;
 pub type Stack = [u8; STACK_SIZE];
 
 /// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, the
-/// `inversion` build idle plus low, medium and high, and the `overflow` build idle plus
-/// the task that overruns its stack.
+/// `inversion` build idle plus low, medium and high, the `prims` build idle plus driver,
+/// two waiters and the timer daemon, and the `overflow` build idle plus the task that
+/// overruns its stack.
 pub const TASKS: usize = if cfg!(feature = "bench") {
     3
 } else if cfg!(feature = "inversion") {
     4
+} else if cfg!(feature = "prims") {
+    5
 } else if cfg!(feature = "overflow") {
     2
 } else {
@@ -639,6 +644,81 @@ impl Semaphore {
     }
 }
 
+/// An event group: 32 bits that tasks set, clear and wait for (FreeRTOS's event groups).
+/// A task waits for any bit of a mask, or with `event::ALL` for all of them; with
+/// `event::CLEAR` the bits of its mask are cleared when its wait ends. One `set` wakes
+/// every task whose wait it completes, and each gets the bits as they were at that
+/// moment, even if they are cleared again before it runs.
+///
+/// Where a semaphore counts, these are flags: setting a bit twice is setting it once.
+/// Use them for state that several tasks look at ("Wi-Fi is up", "all three sensors
+/// have a reading"); for a stream of events to one task, use a queue or notifications.
+/// No `set` for interrupt handlers yet: it scans the tasks, so FreeRTOS hands that job
+/// to its timer task. Notify a task from the handler instead.
+#[allow(dead_code)]
+pub struct EventGroup(kernel::EventGroup);
+
+#[allow(dead_code)]
+impl EventGroup {
+    pub const fn new() -> Self {
+        EventGroup(kernel::EventGroup::new())
+    }
+
+    /// Sets `bits`, switching at once if a task this wakes outranks the caller.
+    pub fn set(&self, bits: u32) {
+        // SAFETY: only tasks set bits, so current is a task id; interrupts are off.
+        interrupt::free(|_| unsafe {
+            if k().set_bits(&self.0, bits) {
+                yield_now();
+            }
+        });
+    }
+
+    /// Clears `bits` and returns the bits as they were.
+    pub fn clear(&self, bits: u32) -> u32 {
+        // SAFETY: interrupts are off.
+        interrupt::free(|_| unsafe { self.0.clear(bits) })
+    }
+
+    pub fn bits(&self) -> u32 {
+        // SAFETY: interrupts are off.
+        interrupt::free(|_| unsafe { self.0.bits() })
+    }
+
+    /// Waits until the bits meet the condition (any bit of `mask`, or all of them with
+    /// `event::ALL`) and returns the bits as they were then. With `event::CLEAR` the bits
+    /// of `mask` are cleared.
+    pub fn wait(&self, mask: u32, flags: u8) -> u32 {
+        assert!(mask != 0, "a wait for no bits never ends");
+        // SAFETY: only tasks wait, so current is a task id; interrupts are off.
+        interrupt::free(|_| unsafe {
+            loop {
+                if let Some(bits) = k().wait_bits(&self.0, mask, flags) {
+                    return bits;
+                }
+                yield_now(); // blocked; resumes here once a `set` has woken us
+            }
+        })
+    }
+
+    /// `wait`, giving up after `ms` milliseconds: None if the condition didn't hold in
+    /// time. See `deadline`.
+    pub fn wait_timeout(&self, mask: u32, flags: u8, ms: u32) -> Option<u32> {
+        assert!(mask != 0, "a wait for no bits never ends");
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            loop {
+                // SAFETY: as in `wait`.
+                match k().wait_bits_until(&self.0, mask, flags, deadline, tick::now()) {
+                    Timed::Done(bits) => return Some(bits),
+                    Timed::TimedOut => return None,
+                    Timed::Waiting => yield_now(),
+                }
+            }
+        })
+    }
+}
+
 /// The tick at which a wait of `ms` milliseconds from now ends. A tick is 1 ms and the
 /// current one is already under way, so the wait lasts between `ms - 1` and `ms` ms
 /// (FreeRTOS's tick-counted timeouts behave the same). 0 only tries, without waiting.
@@ -834,6 +914,84 @@ impl<T: Copy, const C: usize> Queue<T, C> {
     #[inline(always)]
     pub unsafe fn receiver_waiting(&self) -> bool {
         unsafe { self.0.waiters().0 != 0 }
+    }
+}
+
+/// Task notifications: 32 bits per task that other tasks and interrupt handlers set and
+/// only the task itself waits for (FreeRTOS's task notifications, used `eSetBits`-style).
+/// A notify names its task, so there is no object to keep and no scan over the tasks to
+/// find who waits: it is the cheapest way to wake one known task. A task waits for a
+/// mask of its bits, and only those wake it, so one task's bits can serve several
+/// users that each keep to their own (the UART's transmit side uses `uart::NOTIFY_ROOM`).
+/// Setting a bit that is already set does nothing more: they don't count.
+///
+/// Sets `bits` for `task`, switching at once if it was waiting for one of them and
+/// outranks the caller.
+#[allow(dead_code)]
+pub fn notify(task: usize, bits: u32) {
+    assert!(task < TASKS, "no such task");
+    // SAFETY: only tasks notify this way, so current is a task id; interrupts are off.
+    interrupt::free(|_| unsafe {
+        if k().notify(task, bits) {
+            yield_now();
+        }
+    });
+}
+
+/// Waits until one of the bits in `mask` is set in the running task's notification
+/// bits, and returns those bits, clearing them. Bits outside `mask` stay set.
+pub fn notify_wait(mask: u32) -> u32 {
+    assert!(mask != 0, "a wait for no bits never ends");
+    // SAFETY: only tasks wait, so current is a task id; interrupts are off.
+    interrupt::free(|_| unsafe {
+        loop {
+            if let Some(bits) = k().notify_wait(mask) {
+                return bits;
+            }
+            yield_now(); // blocked; resumes here once a notify has woken us
+        }
+    })
+}
+
+/// `notify_wait`, giving up after `ms` milliseconds: None if none of the bits came. See
+/// `deadline`.
+#[allow(dead_code)]
+pub fn notify_wait_timeout(mask: u32, ms: u32) -> Option<u32> {
+    notify_wait_until(mask, deadline(ms))
+}
+
+/// `notify_wait`, giving up once tick `at` has come (`tick::now()` is `at` or later).
+/// For a task that wakes at set times whatever happens in between, as the timer daemon
+/// does.
+#[allow(dead_code)]
+pub fn notify_wait_until(mask: u32, at: u32) -> Option<u32> {
+    assert!(mask != 0, "a wait for no bits never ends");
+    interrupt::free(|_| unsafe {
+        loop {
+            // SAFETY: as in `notify_wait`.
+            match k().notify_wait_until(mask, at, tick::now()) {
+                Timed::Done(bits) => return Some(bits),
+                Timed::TimedOut => return None,
+                Timed::Waiting => yield_now(),
+            }
+        }
+    })
+}
+
+/// `notify` for interrupt handlers (interrupts are off): if `task` was waiting for one
+/// of `bits` and outranks the interrupted task, asks for a switch once the handler has
+/// returned, as `wake_from_isr` does. Out of line for the same reason: the handler
+/// shouldn't save this path's registers on every run.
+///
+/// # Safety
+/// Interrupts off, and `task` a task id.
+#[inline(never)]
+pub unsafe fn notify_from_isr(task: usize, bits: u32) {
+    unsafe {
+        if k().notify_from_isr(task, bits) {
+            tick::cut_stretch();
+            request_switch();
+        }
     }
 }
 

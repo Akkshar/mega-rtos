@@ -208,9 +208,10 @@ Each milestone ends with a number you measured, not just "it works".
 
   | Mode | Gates | Now |
   |---|---|---|
-  | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110 | 609, 899, 47, 70, 90 |
+  | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
-  | demo | busy ≤ 2 %, worst wake after a send ≤ 150 µs, ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.3 %, 124 µs, 25, 72 µs |
+  | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 156 µs, 26, 72 µs |
+  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; and 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)) | 48–52 µs, 96 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -1014,6 +1015,224 @@ task, and the tick's 9–17 cycles. FreeRTOS makes features like this optional (
 cargo feature could do the same if it ever matters. All five hil modes pass (demo, bench, preempt,
 inversion, overflow), and the inversion mode has 12 checks now.
 
+## Task notifications, event groups and software timers
+
+Three more of FreeRTOS's primitives, each built on the wait channels and timed waits the kernel
+already had. Notifications let one task or interrupt wake a particular task. Event groups are
+shared flags that several tasks can wait for. Software timers run a function later, or every
+period, in a task of their own.
+
+### Task notifications
+
+Every task has 32 notification bits. `sched::notify(task, bits)` sets some of them, and
+`notify_wait(mask)` waits until one of the bits in `mask` is set, then returns those bits and
+clears them. This is FreeRTOS's `xTaskNotify` with `eSetBits` and `xTaskNotifyWait`, with one
+difference: FreeRTOS's wait returns on any notification, while this one waits for its mask, and
+bits outside the mask stay set for a later wait. So two users of one task's bits, a driver and the
+application, leave each other's alone. `notify_wait_timeout` gives up after `ms` milliseconds, and
+interrupt handlers have `notify_from_isr`, which asks for a switch when the woken task outranks the
+interrupted one, as `wake_from_isr` does.
+
+A notify names its task, so it needs no object and no scan: it sets the bits and, if that task
+waits for one of them, makes it Ready. Each task's `notify_waiting` byte says whether it waits, and
+its address is the task's wait channel. That keeps timeouts working with nothing new: a deadline
+undoes the wait through the channel, as it does for a semaphore's waiter count.
+
+**The UART's transmit side is the first user.** A writer that finds the 128-byte buffer full used to
+block on the buffer's address, and the transmit interrupt woke it with `wake_from_isr`, which
+scans the tasks for waiters on that channel. Only one task writes at a time (the callers share the
+UART through a lock), so the interrupt can know exactly whom to wake. The writer now notes its
+task id and waits for bit 31 (`NOTIFY_ROOM`, the top bit, so tasks keep the low ones), and the
+interrupt notifies it once half the buffer is free. The wait first made `write_byte` save 12
+registers on every byte, full buffer or not. Moved into a cold, out-of-line `wait_for_room`, it
+left `write_byte` at 50 instructions and 3 saved registers, against 86 and 7 before. That saving
+comes from moving the wait out of line, not from notifications: the old wait could have been moved
+out the same way.
+
+**What it costs.** In the bench, a task notifying itself and taking the bit costs 100 cycles,
+twice a semaphore's take + give (47). Each half finds the task's 4-byte bits and mask by
+multiplying its id by 4, in its own critical section that reloads `current`. 12 of the cycles are
+the benchmark loop's own: short of registers, it stores six counter bytes inside the timed part.
+On the board a notify
+to a waiting higher-priority task gets it running 48–52 µs later, and a semaphore give 48 µs: the
+same at the stamp's 4 µs resolution. **So notifications are not faster here.** FreeRTOS's are,
+because its semaphores are queues underneath, while this kernel's semaphore is already a counter
+with a waiter count. What notifications add is a wake aimed at one task without an object, and 32
+independent bits per task.
+
+### Event groups
+
+`EventGroup` holds 32 bits that tasks `set`, `clear` and `wait` for (FreeRTOS's
+`xEventGroupSetBits`, `xEventGroupClearBits`, `xEventGroupWaitBits`). A task waits for any bit of a
+mask, or with `event::ALL` for all of them, and with `event::CLEAR` the bits of its mask are cleared
+when its wait ends. `wait_timeout` gives up after `ms` milliseconds. Where a semaphore counts, these
+are flags: setting a bit twice is setting it once. They suit state that several tasks look at
+("the network is up", "all three sensors have a reading").
+
+Waiters block on the group's channel, the address of its waiter count. `set` ORs the bits in, and
+with nobody waiting that is all. Otherwise `settle` scans the tasks blocked on the group and wakes
+every one whose condition now holds. Two details follow FreeRTOS:
+
+- **Each woken task gets the bits as they were at the `set`** (kept per task in `wait_got`). By the
+  time it runs, another waiter's clear-on-exit or a `clear` may have changed the group.
+- **Clear-on-exit happens after the scan.** The bits to clear are collected while waking and
+  cleared at the end, so two waiters for the same bit both get it, even if the first one woken
+  clears it.
+
+A wait for a group and a wait for notifications share the per-task mask: a task waits for one
+thing at a time, and a notify only looks at the mask when that task's `notify_waiting` is set. There
+is no `set` for interrupt handlers yet. It scans the tasks, so FreeRTOS hands that job to its timer
+task; a handler can notify a task instead.
+
+### Software timers
+
+`Timer::new(id, callback)` makes a timer, usually in a static, and `start(after, period)` runs the
+callback `after` ms from now, then every `period` ms, or once if `period` is 0. `start_at` takes an
+absolute tick, so a timer can line up with other deadlines, and `stop` and `active` do what they
+say. The callbacks run one after another in a task of their own, the timer daemon (FreeRTOS's timer
+service task), with interrupts on. They may take locks, send, notify, and start or stop timers,
+but they must not block, or every other timer waits too.
+
+The table lives in the kernel crate (`kernel::Timers`), so its rules have host tests:
+
+- An auto-reload timer's next expiry is its last one plus the period, not the time the daemon got
+  round to it. A late daemon delays one callback but doesn't shift the ones after it.
+- A daemon more than a period behind gets the timer once for each period it missed, as FreeRTOS
+  (10.5 on) calls the callback for each.
+- Expiries are compared by their signed difference, like the sleeper list's deadlines, so they
+  keep working across the `u32` wrap.
+
+FreeRTOS's `xTimerStart` sends a command to the daemon through a queue. Here `start` and `stop`
+change the table themselves, with interrupts off, and `start` notifies the daemon (bit `WAKE`) so it
+works out again how long it may sleep. A notification that comes while the daemon is busy stays
+set, so the daemon sees it before it sleeps, and no start is missed. `stop` doesn't wake it: at
+worst the daemon wakes once for nothing, finds nothing due, and sleeps again.
+
+The daemon's loop asks the table one question, `pop_due(now)`, which answers `Run(id)` (that timer
+expired and has moved on, or stopped if it was a one-shot), `At(tick)` (nothing is due before that
+tick), or `Idle` (no timer runs). It runs the callback outside the critical section and asks again,
+or waits for `WAKE` until the tick, or without a deadline.
+
+**In the demo, task 2 is now the daemon**, and `blink` is a 250 ms timer callback instead of a task
+that slept. The daemon shares `consumer`'s priority and comes first in `pick`'s scan, so on the
+ticks it shares with `producer` (every 500 ms) `consumer` waits for it, as it waited for `blink`.
+That is the demo's worst wake-up, and the daemon made it slower: **124 → 156 µs** (88 µs on the
+other ticks, as before). The first version was 168 µs. Its daemon asked the table three times per
+wake (is a timer due, is another, when is the next), and each scan was an out-of-line call that
+saved 8 registers and reloaded the best expiry from the table at every step: about 140 cycles a
+scan. Now one question answers both "what is due" and "until when", and the scan, inlined, keeps
+the best expiry in registers: about 90 cycles with one timer running. The rest is what a general
+daemon does that `blink` didn't: a second scan after the callback (a callback may start or stop
+timers, so the table must be read again), an indirect call, and a notification wait with a
+deadline instead of a sleep, which checks the bits before and after. The gate moved to 180 µs.
+
+One more cost shows on the stacks. Interrupts run on whichever task they interrupt, usually
+`idle`. Every 250 ms the tick now times out the daemon's wait through `time_out_due`, which saves 14
+registers, a path `blink`'s plain sleep never took. `idle`'s deepest stack grew by exactly those
+17 B (14 registers plus a 3-byte return address), 57 → 74 B, and `report`'s by 13 B.
+
+### Testing them
+
+Nineteen new host tests (59 in all) cover:
+
+- notifications: a wake only for a bit the task waits for, a notify that comes before the wait
+  (kept, and repeats collapse into one), a task waiting for other bits staying blocked, a deadline
+  and its cancel, and a notify from an interrupt (compared with the interrupted task, never a
+  switch at boot);
+- event groups: any and all, a shared bit with clear-on-exit, a pulse (set and cleared before the
+  waiter runs), a wait that is already met, a woken waiter that outranks the setter, a deadline and
+  its cancel, and notifications and groups kept apart;
+- timers: a one-shot, phase kept, catch-up, ordering and ties, stop and restart, the `u32` wrap,
+  and `pop_due`'s answers.
+
+40 deliberate mutations (12 for notifications, 17 for event groups, 11 for timers) each fail at
+least one of them.
+
+On the board, a new image (`--features prims`, `hil --mode prims`) runs one round after another and
+prints three lines a round, which hil checks in every round:
+
+- **Notifications.** `driver` notifies `a` with a bit `a` doesn't wait for (it must stay blocked),
+  then with the one it waits for: `a` outranks `driver`, so it must have run by the time `notify`
+  returns. `a` then takes the first bit, which must still be set. `driver` times the wake, and a
+  semaphore give to `a` the same way, then waits 20 ms for a notification that never comes.
+- **Event groups.** `driver` sets one of the two bits `a` waits for (all of them, with
+  clear-on-exit), then the bit `b` waits for along with `a`'s second one. That one `set` completes
+  both waits: `a` and then `b` must run before it returns, both seeing `a`'s bits, and `a`'s clear
+  must leave the group empty. Then a 20 ms wait for a bit nobody sets.
+- **Timers.** A 10 ms auto-reload timer must run exactly 100 times in 990 ms, then stay stopped. A
+  50 ms one-shot must run once, 49–50 ms after its start. Last, `driver` starts a 1 s one-shot and
+  then, while the daemon sleeps until it, a 15 ms one, which only fires on time if `start` woke
+  the daemon.
+
+Both timeouts must end between `ms − 1` and `ms`, and the board's answer is 19.57–19.81 ms of 20.
+The three lines (about 300 bytes) also overfill the transmit buffer every round, so `driver`
+waits for room through `notify_from_isr` each time. The timer runs 96 µs after its tick on every
+one of the 100 runs: the tick that ends idle's stretched period times out the daemon's wait, the
+switch, and the scan. Gates: a notify wake ≤ 64 µs, a timer ≤ 120 µs late, and notify + wait ≤ 120
+cycles in the bench.
+
+Twelve deliberately broken images, each one line different, show that every new check can fail:
+
+| Broken | What hil saw |
+|---|---|
+| `notify` doesn't switch to the task it woke | switched at once `no`, and the wake gate |
+| `notify_wait` clears every bit, not only its mask's | only the banner (below): 13 of 16 checks failed |
+| `set` wakes only the first waiter whose condition holds | only the banner: 13 failed |
+| `settle` ignores clear-on-exit | only the banner: 13 failed |
+| a woken waiter reads the group, not what was set | both got the bits `no` (`a`'s clear had emptied it) |
+| a timeout's deadline a tick late | timeouts after 20.81 ms (notify) and 20.77 ms (event) of 20 |
+| an auto-reload period a tick long | 91 runs instead of 100, and the late gate |
+| the daemon sleeps a tick past each expiry | 99 runs, 1 096 µs late, both one-shots 1 ms late |
+| `stop` does nothing | stopped `no` |
+| `start` expires a tick late | both one-shots 1 ms late |
+| `start` doesn't wake the daemon | no timer ran at all: the daemon slept from boot |
+| `notify` yields even with nobody to wake (bench) | notify + wait 697 cycles, gate 120 |
+
+The three that printed only the banner failed the same way. Each bug left `EV_B` set with nobody
+to clear it: `a` stuck waiting for a bit already cleared, `a` never woken, or no clear at all. `b`
+waits for any of `EV_B`, so its wait returned at once, every time, and it looped forever above
+`driver`. The tool tests keep the real lines from these runs (`test_prims_broken_builds`).
+
+**A bug the no-wake build turned up.** That build also failed a check it wasn't aimed at: in some
+rounds its 20 ms notify timeout ended after 18.64–18.72 ms, a tick early. The cause is older, in
+tickless idle, and that build's timing happened to hit it. When an interrupt wakes a task within
+32 µs (`MARGIN`) of a millisecond boundary, `cut_stretch` can't end the period at that boundary,
+because the counter might pass the new compare value before the write lands. So it ends the period
+at the boundary after that, 2 ms after the last credited tick. For the millisecond in between, the
+woken task runs with `now()` one tick behind, and a deadline it computes then comes a tick early.
+An instrumented build caught it: every short wait started 1.44 ms into a cut 2 ms period, and the
+others in a plain 1 ms one. Reading the code, `cut_stretch`'s other early return (the stretch
+ends within a millisecond or two anyway) leaves `now()` behind the same way. The normal images
+haven't hit it in any run, but it breaks the `ms − 1` promise, so it is the next thing to fix.
+
+| On the board | before | **after** |
+|---|---|---|
+| `bench`: round trip min / slowest, cycles | 609 / 899 | 609 / 899 |
+| `bench`: semaphore / mutex / queue / **notify + wait**, cycles | 47 / 70 / 90 / – | 47 / 70 / 90 / **100** |
+| demo: busy (busiest second after start-up) | 1.28–1.29 % | 1.22 % |
+| demo: `consumer` runs after a send, usually / at worst | 88 / 124 µs | 88 / **156 µs** |
+| demo: key → `shell` running (the firmware's 4 µs stamp) | 68 µs | 72 µs |
+| demo: receive / transmit interrupt → `shell` chosen (analyser, median) | 64.50 / 56.75 µs | 65.00 / **54.25 µs** |
+| bench-preempt: tick → next task running (analyser, median) | 31.29–31.33 µs | 31.25–31.33 µs |
+| demo: deepest stack of `idle` / `report` / task 2 | 57 / 154 / 53 B | 74 / 167 / 52 B |
+| inversion: `high` waits behind the semaphore / mutex; gives up after | 22 676 / 2 184; 1 024 / 1 032 µs | the same |
+| overflow: halts at | 314 → 317 B | the same |
+| prims: notify / semaphore wake; timer late; timeouts of 20 ms | – | 48–52 / 48 µs; 96 µs; 19 568–19 808 µs |
+| flash / RAM: demo, bench | 19 488 / 2 930, 9 416 / 1 384 B | 21 570 / 3 060, 10 272 / 1 444 B |
+
+The demo's "before" column is the previous commit's image, run the same evening; the rest are
+that commit's own measurements, from the day before. The key figure moved by one 4 µs step of the
+stamp, and the old image gave 68 µs this evening and 72 µs the day before. The demo's busy time fell
+a little, already in a build with only the new `write_byte` (1.21 %): printing costs less per byte. The extra RAM is 14 bytes per task (bits,
+mask, `notify_waiting`, the group flags and `wait_got`), plus in the demo the timer table (36 B)
+and its callbacks. All six hil modes pass (demo, bench, preempt, inversion, overflow, prims), and
+the rebuilt images are byte-identical to the ones the board ran.
+
+The analyser rows came a night later (the analyser had dropped off the USB hub), with both images
+flashed in turn, two runs each. The transmit interrupt now wakes the writer with `notify_from_isr`,
+which names the task, where the old buffer channel's wake scanned for waiters: `shell` is chosen
+2.5 µs sooner. The receive side still scans; its 0.5 µs is two steps of the analyser's 0.25 µs.
+
 ## Measuring (M6) and testing (M7)
 
 | Analyser channel (silkscreen) | Mega pin | Signal |
@@ -1033,6 +1252,7 @@ cargo build --release --features bench && cp target/avr-none/release/mega-rtos.e
 cargo build --release --features bench-detail   # bench plus next_task/pick timings (a few cycles slower)
 cargo build --release --features bench-preempt && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-preempt.elf
 cargo build --release --features inversion && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
+cargo build --release --features prims && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
 
 # Flash the demo and open the serial console at 57600 baud: t = top, h = help
 cargo run --release
@@ -1042,6 +1262,7 @@ uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rto
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt  # banner only
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-prims.elf --mode prims
 
 # Logic analyser: 2 s at 4 MHz, then tick jitter, real clock, ISR latency, task timeline,
 # awake time, wake-ups/s and the gaps between tick interrupts (tickless idle stretches them)

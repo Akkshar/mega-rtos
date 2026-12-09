@@ -14,7 +14,9 @@
 //! buffer that the "data register empty" interrupt drains one byte at a time (the
 //! USART holds only one byte besides the one it is shifting out, and the ATmega2560 has
 //! no DMA). A task that finds it full blocks instead of spinning, and the interrupt
-//! wakes it (`sched::wake_from_isr`) once half of it is free. Received bytes go through
+//! notifies it (`sched::notify_from_isr`, bit `NOTIFY_ROOM`) once half of it is free.
+//! Only one task can be writing (the callers share the UART through a lock), so the
+//! interrupt knows exactly whom to wake. Received bytes go through
 //! a 16-slot `sched::Queue`: the receive interrupt sends each one with
 //! `Queue::send_from_isr`, which never waits (a byte that finds the queue full is
 //! dropped and counted), and `read_byte` is the queue's `receive`. The benchmarks keep
@@ -72,8 +74,7 @@ impl Uart0 {
         interrupt::free(|_| unsafe {
             while TX_HEAD.wrapping_sub(TX_TAIL) as usize == TX_SIZE {
                 if interrupts_on {
-                    TX_WAITING = true;
-                    sched::block_on(chan(&raw const TX)); // `on_udre` wakes us
+                    wait_for_room();
                 } else {
                     while self.usart.ucsr0a().read().udre0().bit_is_clear() {}
                     self.usart.udr0().write(|w| w.set(TX[TX_TAIL as usize % TX_SIZE]));
@@ -118,9 +119,13 @@ static mut TX: [u8; TX_SIZE] = [0; TX_SIZE];
 static mut TX_HEAD: u8 = 0;
 #[cfg(not(feature = "bench"))]
 static mut TX_TAIL: u8 = 0;
-/// A writer is blocked on a full buffer.
+/// The task blocked on a full buffer, plus 1; 0 if none.
 #[cfg(not(feature = "bench"))]
-static mut TX_WAITING: bool = false;
+static mut TX_WRITER: u8 = 0;
+/// The notification bit `on_udre` sets for a blocked writer once the buffer has room.
+/// The top bit, so tasks can use the low ones as they like.
+#[cfg(not(feature = "bench"))]
+pub const NOTIFY_ROOM: u32 = 1 << 31;
 /// Received bytes, from the receive interrupt to `read_byte`.
 #[cfg(not(feature = "bench"))]
 static RX: sched::Queue<u8, RX_SLOTS> = sched::Queue::new();
@@ -137,9 +142,15 @@ static mut RX_WOKE_AT: Option<crate::tick::Stamp> = None;
 #[cfg(not(feature = "bench"))]
 static mut INTERRUPTS: u16 = 0;
 
+/// Blocks the calling task until `on_udre` says the buffer has room (interrupts off).
+/// Out of line and cold: inlined, the wait made `write_byte` save 5 more registers on
+/// every byte, full buffer or not.
 #[cfg(not(feature = "bench"))]
-fn chan<T>(p: *const T) -> *const () {
-    p as *const ()
+#[cold]
+#[inline(never)]
+unsafe fn wait_for_room() {
+    unsafe { TX_WRITER = sched::current() as u8 + 1 };
+    sched::notify_wait(NOTIFY_ROOM); // `on_udre` notifies us
 }
 
 #[cfg(not(feature = "bench"))]
@@ -228,9 +239,10 @@ extern "avr-interrupt" fn on_udre() {
             usart.ucsr0b().modify(|_, w| w.udrie0().clear_bit());
         }
         // Wake a blocked writer once half the buffer is free, not after every byte.
-        if TX_WAITING && left <= TX_SIZE / 2 {
-            TX_WAITING = false;
-            sched::wake_from_isr(chan(&raw const TX));
+        if TX_WRITER != 0 && left <= TX_SIZE / 2 {
+            let writer = (TX_WRITER - 1) as usize;
+            TX_WRITER = 0;
+            sched::notify_from_isr(writer, NOTIFY_ROOM);
         }
     }
 }

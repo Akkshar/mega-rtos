@@ -13,28 +13,39 @@ import la
 
 DEMO_LOG = """\
 mega-rtos M5 demo: 6 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
-t=1001 ms  busy 0.20%  switches/s=37  ticks/s=12  uart irq/s=71  stack: idle 65 report 120 blink 60 consumer 90 producer 70 shell 150 B
+t=1001 ms  busy 0.20%  switches/s=37  ticks/s=12  uart irq/s=71  stack: idle 65 report 120 timers 60 consumer 90 producer 70 shell 150 B
   event 10: woke 80 us after send (worst 80 us), 1 in bursts, 0 out of sequence
-t=2001 ms  busy 0.43%  switches/s=39  ticks/s=16  uart irq/s=187  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 150 B
+t=2001 ms  busy 0.43%  switches/s=39  ticks/s=16  uart irq/s=187  stack: idle 65 report 121 timers 60 consumer 92 producer 70 shell 150 B
 top: t=2035 ms, CPU over the last 2034 ms
  id task      prio state       cpu %  stack
   0 idle      0 ready        99.53   86 B
   1 report    1 sleeping      0.28  159 B
-  2 blink     2 sleeping      0.01   67 B
+  2 timers    2 blocked       0.01   67 B
   3 consumer  2 blocked       0.12  115 B
   4 producer  3 sleeping      0.05   80 B
   5 shell     2 running       0.00  219 B
 key: shell ran 64 us after the receive interrupt (worst 64 us)
 rx: 24 bytes, 7 dropped (queue full)
   event 20: woke 120 us after send (worst 120 us), 6 in bursts, 0 out of sequence
-t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65 report 121 blink 60 consumer 92 producer 70 shell 219 B
+t=3001 ms  busy 0.41%  switches/s=39  ticks/s=16  uart irq/s=188  stack: idle 65 report 121 timers 60 consumer 92 producer 70 shell 219 B
 """
 
 BENCH_LOG = """\
 mega-rtos bench: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer read 7 cycles)
-bench: uncontended semaphore take+give min 47, mutex lock+unlock min 74, queue send+receive min 91 cycles over 1000 rounds
+bench: uncontended semaphore take+give min 47, mutex lock+unlock min 70, queue send+receive min 90, notify+wait min 100 cycles over 1000 rounds
 bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer read 7 cycles)
+"""
+
+# A real run from 2026-12-09, its first two rounds.
+PRIMS_LOG = """\
+mega-rtos prims: 5 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+prims: notify switched at once yes, other bit kept yes, wake 48 us (semaphore 48 us), 20 ms timeout after 19808 us
+prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19772 us
+prims: timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us
+prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 48 us), 20 ms timeout after 19568 us
+prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19772 us
+prims: timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us
 """
 
 # A real run, cut to its last dives: the board prints one line per dive (3 bytes deeper
@@ -214,6 +225,13 @@ class TestHilParsers(unittest.TestCase):
         _, checks = hil.check_demo(log.replace(", 6 in bursts, 0 out of sequence", "").splitlines())
         self.assertFalse(checks[name])
 
+    def test_demo_wake_latency_gate(self):
+        name = "worst wake latency <= 180 us"
+        _, checks = hil.check_demo(DEMO_LOG.replace("worst 120 us", "worst 180 us").splitlines())
+        self.assertTrue(checks[name])
+        _, checks = hil.check_demo(DEMO_LOG.replace("worst 120 us", "worst 184 us").splitlines())
+        self.assertFalse(checks[name])  # one 4 us step of the stamp more
+
     def test_demo_fails_on_deep_stack(self):
         log = DEMO_LOG.replace("report 121", "report 300")
         _, checks = hil.check_demo(log.splitlines())
@@ -225,8 +243,9 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["round_trip_cycles_max"], [899, 899])
         self.assertEqual(metrics["per_switch_us_min"], 19.03)
         self.assertEqual(metrics["semaphore_take_give_cycles_min"], 47)
-        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 74)
-        self.assertEqual(metrics["queue_send_receive_cycles_min"], 91)
+        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 70)
+        self.assertEqual(metrics["queue_send_receive_cycles_min"], 90)
+        self.assertEqual(metrics["notify_wait_cycles_min"], 100)
         self.assertTrue(all(checks.values()), checks)
 
     def test_bench_needs_the_lock_line(self):
@@ -238,13 +257,23 @@ class TestHilParsers(unittest.TestCase):
 
     def test_bench_before_the_queue(self):
         # The lock line ended after the mutex: those numbers still parse, the queue's fails.
-        log = BENCH_LOG.replace(", queue send+receive min 91", "")
+        log = BENCH_LOG.replace(", queue send+receive min 90, notify+wait min 100", "")
         metrics, checks = hil.check_bench(log.splitlines())
-        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 74)
+        self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 70)
         self.assertTrue(checks["mutex lock+unlock <= 90 cycles"])
         self.assertFalse(checks["queue send+receive <= 110 cycles"])
-        _, checks = hil.check_bench(BENCH_LOG.replace("receive min 91", "receive min 130").splitlines())
+        _, checks = hil.check_bench(BENCH_LOG.replace("receive min 90", "receive min 130").splitlines())
         self.assertFalse(checks["queue send+receive <= 110 cycles"])
+
+    def test_bench_notify(self):
+        name = "notify+wait <= 120 cycles"
+        # Before notifications the line ended after the queue.
+        metrics, checks = hil.check_bench(BENCH_LOG.replace(", notify+wait min 100", "").splitlines())
+        self.assertEqual(metrics["queue_send_receive_cycles_min"], 90)
+        self.assertFalse(checks[name])
+        # What a build whose notify yielded even with nobody to wake printed.
+        _, checks = hil.check_bench(BENCH_LOG.replace("notify+wait min 100", "notify+wait min 697").splitlines())
+        self.assertFalse(checks[name])
 
     def test_gates_catch_the_earlier_slow_versions(self):
         # Each of these is a number the board really printed before a fix.
@@ -256,12 +285,14 @@ class TestHilParsers(unittest.TestCase):
             self.assertFalse(checks["round trip min <= 650 cycles"], before)
         _, checks = hil.check_bench(BENCH_LOG.replace("max 899", "max 1184").splitlines())
         self.assertFalse(checks["slowest round <= 970 cycles"])  # M6, before tickless idle
-        _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 74", "lock+unlock min 154").splitlines())
+        _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 70", "lock+unlock min 154").splitlines())
         self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])  # before the waiter count
         _, checks = hil.check_bench(BENCH_LOG.replace("take+give min 47", "take+give min 106").splitlines())
         self.assertFalse(checks["semaphore take+give <= 60 cycles"])  # before its waiter count
-        _, checks = hil.check_demo(DEMO_LOG.replace("worst 120 us", "worst 156 us").splitlines())
-        self.assertFalse(checks["worst wake latency <= 150 us"])  # before the `% TASKS` fix
+        # Before the `% TASKS` fix the demo's worst wake was 156 us, as on the timer daemon's
+        # ticks now (gate 180), so the bench's round trip is what catches that one.
+        _, checks = hil.check_bench(BENCH_LOG.replace("min 609", "min 1464").splitlines())
+        self.assertFalse(checks["round trip min <= 650 cycles"])
         _, checks = hil.check_demo(DEMO_LOG.replace("busy 0.43%", "busy 2.50%").splitlines())
         self.assertFalse(checks["busy <= 2.0%"])  # M6, with the 1 ms tick and the blocking UART
 
@@ -310,9 +341,80 @@ class TestHilParsers(unittest.TestCase):
             self.assertFalse(checks["no stack overflow reported"], check.__name__)
 
     def test_gate_override(self):
-        gates = dict(hil.GATES, mutex_cycles=70)
+        gates = dict(hil.GATES, mutex_cycles=69)
         _, checks = hil.check_bench(BENCH_LOG.splitlines(), gates)
-        self.assertFalse(checks["mutex lock+unlock <= 70 cycles"])
+        self.assertFalse(checks["mutex lock+unlock <= 69 cycles"])
+
+    def test_prims(self):
+        metrics, checks = hil.check_prims(PRIMS_LOG.splitlines())
+        self.assertEqual(metrics["rounds"], 2)
+        self.assertEqual(metrics["notify_wake_us"], [48, 52])
+        self.assertEqual(metrics["semaphore_wake_us"], [48, 48])
+        self.assertEqual(metrics["timeout_ms"], 20)
+        self.assertEqual(metrics["notify_timeout_after_us"], [19568, 19808])
+        self.assertEqual(metrics["timer_runs"], [100])
+        self.assertEqual(metrics["timer_late_us_max"], 96)
+        self.assertEqual(len(checks), 16)
+        self.assertTrue(all(checks.values()), checks)
+
+    def test_prims_broken_builds(self):
+        # What deliberately broken images printed (README: "Testing them"), each in place of
+        # the matching part of the real run, and the checks that have to catch it.
+        cases = [
+            # notify left the woken task Ready without switching to it
+            ("switched at once yes, other bit kept yes, wake 52 us (semaphore 48 us)",
+             "switched at once no, other bit kept yes, wake 100 us (semaphore 100 us)",
+             ["notify: the woken task runs before notify returns", "notify: wake <= 64 us"]),
+            # a timeout's deadline a tick late
+            ("timeout after 19568 us", "timeout after 20808 us",
+             ["timeouts: notify and event waits give up after ms - 1 to ms"]),
+            # a woken waiter read the group after `a`'s clear-on-exit instead of what was set
+            ("both got the bits yes", "both got the bits no", ["events: both get the bits as they were set"]),
+            # an auto-reload period a tick long
+            ("timers 100 runs of 100, late max 96 us", "timers 91 runs of 100, late max 90096 us",
+             ["timers: exactly 100 runs of the 10 ms timer", "timers: late <= 120 us"]),
+            # the daemon slept a tick past each expiry
+            ("timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; "
+             "earlier start woke the daemon yes after 15048 us",
+             "timers 99 runs of 100, late max 1096 us, stopped yes; one-shot once yes after 51044 us; "
+             "earlier start woke the daemon yes after 16048 us",
+             ["timers: exactly 100 runs of the 10 ms timer", "timers: late <= 120 us",
+              "timers: a 50 ms one-shot runs once, 49-50 ms after its start",
+              "timers: a start wakes the daemon to run an earlier timer on time"]),
+            # stop did nothing
+            ("late max 96 us, stopped yes; one-shot once yes after 50044 us",
+             "late max 104 us, stopped no; one-shot once yes after 49968 us",
+             ["timers: a stopped timer stays stopped"]),
+            # start expired a tick late
+            ("one-shot once yes after 50044 us; earlier start woke the daemon yes after 15048 us",
+             "one-shot once yes after 51044 us; earlier start woke the daemon yes after 16048 us",
+             ["timers: a 50 ms one-shot runs once, 49-50 ms after its start",
+              "timers: a start wakes the daemon to run an earlier timer on time"]),
+            # start didn't wake the daemon, which never ran a timer
+            ("timers 100 runs of 100, late max 96 us, stopped yes; one-shot once yes after 50044 us; "
+             "earlier start woke the daemon yes after 15048 us",
+             "timers 0 runs of 100, late max 0 us, stopped yes; one-shot once no after 0 us; "
+             "earlier start woke the daemon no after 0 us",
+             ["timers: exactly 100 runs of the 10 ms timer",
+              "timers: a 50 ms one-shot runs once, 49-50 ms after its start",
+              "timers: a start wakes the daemon to run an earlier timer on time"]),
+        ]
+        for real, broken, names in cases:
+            self.assertIn(real, PRIMS_LOG)
+            _, checks = hil.check_prims(PRIMS_LOG.replace(real, broken).splitlines())
+            self.assertEqual(sorted(k for k, v in checks.items() if not v), sorted(names), broken)
+        # Three builds printed only the banner: each left EV_B set with nobody to clear it,
+        # so `b`, waiting for any of it, looped above `driver` (notify_wait clearing every
+        # bit, set waking only its first waiter, settle ignoring clear-on-exit).
+        _, checks = hil.check_prims(PRIMS_LOG.splitlines()[:1])
+        failed = [k for k, v in checks.items() if not v]
+        self.assertEqual(len(failed), 13, failed)
+        # The checks those three were meant for, one at a time.
+        for yes, no in (("other bit kept yes", "other bit kept no"),
+                        ("woke a then b yes", "woke a then b no"),
+                        ("cleared on exit yes", "cleared on exit no")):
+            _, checks = hil.check_prims(PRIMS_LOG.replace(yes, no).splitlines())
+            self.assertEqual(sum(not v for v in checks.values()), 1, no)
 
     def test_inversion(self):
         metrics, checks = hil.check_inversion(INVERSION_LOG.splitlines())

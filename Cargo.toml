@@ -22,6 +22,9 @@ inversion = []
 # Replace the demo with a task that overruns its stack on purpose, to show the guard check
 # catching it.
 overflow = []
+# Replace the demo with rounds that check task notifications, event groups and software
+# timers on the board.
+prims = []
 
 [dependencies]
 panic-halt = "1.0.0"

@@ -35,6 +35,8 @@ jobs:
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
           cargo build --release --features overflow
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-overflow.elf
+          cargo build --release --features prims
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
           cargo build --release
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
 
@@ -55,6 +57,12 @@ jobs:
           uv run --no-project --with pyserial python tools/hil.py
           --elf target/fw/mega-rtos-overflow.elf --mode overflow
           --log target/hil/overflow.log > target/hil/overflow.json
+
+      - name: Notifications, event groups and software timers on the board
+        run: >
+          uv run --no-project --with pyserial python tools/hil.py
+          --elf target/fw/mega-rtos-prims.elf --mode prims
+          --log target/hil/prims.log > target/hil/prims.json
 
       # The demo runs last, so it's what stays on the board afterwards.
       - name: Demo checks on the board

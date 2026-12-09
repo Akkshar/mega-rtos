@@ -692,3 +692,212 @@ fn unlock_hands_over_to_a_timed_waiter_and_cancels_its_deadline() {
     assert!(!tick(&mut s, 3, 10));
     assert_eq!((unsafe { m.waiters() }, unsafe { m.owner() }), (0, 3));
 }
+
+// --- task notifications ------------------------------------------------------------------
+
+fn notify(s: &mut Sched<6>, id: usize, t: usize, bits: u32) -> bool {
+    run(s, id);
+    unsafe { s.notify(t, bits) }
+}
+
+fn notify_wait(s: &mut Sched<6>, id: usize, mask: u32) -> Option<u32> {
+    run(s, id);
+    unsafe { s.notify_wait(mask) }
+}
+
+#[test]
+fn a_notify_wakes_its_task_only_for_a_bit_it_waits_for() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    assert_eq!(notify_wait(&mut s, 2, 0b01), None);
+    assert_eq!((s.state[2], s.waiting_on[2], s.notify_waiting[2]), (State::Blocked, s.notify_chan(2), 1));
+    assert!(!notify(&mut s, 1, 2, 0b10), "not a bit it waits for");
+    assert_eq!((s.state[2], s.notify_bits[2]), (State::Blocked, 0b10));
+    assert!(notify(&mut s, 1, 2, 0b01), "task 2 (prio 2) outranks task 1");
+    assert_eq!((s.state[2], s.notify_waiting[2]), (State::Ready, 0));
+    assert_eq!(notify_wait(&mut s, 2, 0b01), Some(0b01));
+    assert_eq!(s.notify_bits[2], 0b10, "the other bit is still there for a later wait");
+    assert_eq!(notify_wait(&mut s, 2, 0b11), Some(0b10));
+}
+
+#[test]
+fn a_notify_that_comes_first_is_kept_and_repeats_collapse() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    assert!(!notify(&mut s, 1, 3, 0b100));
+    assert!(!notify(&mut s, 1, 3, 0b100));
+    assert_eq!(s.state[3], State::Ready, "not waiting: only the bits change");
+    assert_eq!(notify_wait(&mut s, 3, 0b100), Some(0b100), "taken at once, without blocking");
+    assert_eq!(notify_wait(&mut s, 3, 0b100), None, "two notifies of one bit are one");
+}
+
+#[test]
+fn a_notify_leaves_a_task_that_waits_for_something_else_blocked() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let sem = Semaphore::new(0);
+    // An earlier notify wait leaves its mask behind; it must not count once it's over.
+    assert_eq!(notify_wait(&mut s, 4, u32::MAX), None);
+    assert!(!notify(&mut s, 1, 4, 1));
+    assert_eq!(notify_wait(&mut s, 4, u32::MAX), Some(1));
+    assert!(!take(&mut s, 4, &sem), "blocks: the count is 0");
+    assert!(!notify(&mut s, 1, 4, u32::MAX));
+    assert_eq!((s.state[4], s.waiting_on[4], s.notify_bits[4]), (State::Blocked, sem.chan(), u32::MAX));
+    // and a notify for task 4 touches no other task
+    assert_eq!(notify_wait(&mut s, 5, 1), None);
+    assert!(!notify(&mut s, 1, 4, 1));
+    assert_eq!(s.state[5], State::Blocked);
+}
+
+#[test]
+fn notify_from_isr_compares_with_the_interrupted_task_and_never_switches_at_boot() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    assert_eq!(notify_wait(&mut s, 2, 1), None);
+    run(&mut s, 3); // the interrupt lands in task 3 (prio 3)
+    assert!(!unsafe { s.notify_from_isr(2, 1) });
+    assert_eq!(s.state[2], State::Ready);
+    assert_eq!(notify_wait(&mut s, 2, 1), Some(1));
+    assert_eq!(notify_wait(&mut s, 2, 1), None);
+    run(&mut s, 1); // ... in task 1 (prio 1)
+    assert!(unsafe { s.notify_from_isr(2, 1) });
+    assert_eq!(notify_wait(&mut s, 2, 1), Some(1));
+    let mut boot = sched([1, 2, 3, 1, 1]);
+    assert_eq!(notify_wait(&mut boot, 2, 1), None);
+    boot.current = 6;
+    assert!(!unsafe { boot.notify_from_isr(2, 1) }, "no switch from the boot context");
+    assert_eq!(boot.state[2], State::Ready);
+}
+
+#[test]
+fn a_notify_wait_deadline_undoes_the_wait_and_a_notify_cancels_it() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.notify_wait_until(1, 10, 0) }, Timed::Waiting);
+    assert_eq!((sleepers(&s), s.timed[2]), (vec![2], true));
+    assert!(!tick(&mut s, 1, 10));
+    assert_eq!((s.state[2], s.notify_waiting[2], s.timed[2]), (State::Ready, 0, false));
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.notify_wait_until(1, 10, 10) }, Timed::TimedOut);
+    assert!(!notify(&mut s, 1, 2, 1), "nobody waits now: the bit is only kept");
+    assert_eq!(s.notify_bits[2], 1);
+    // A notify that comes first takes the task off the sleeper list.
+    run(&mut s, 3);
+    assert_eq!(unsafe { s.notify_wait_until(4, 20, 11) }, Timed::Waiting);
+    assert!(!notify(&mut s, 1, 3, 4));
+    assert_eq!((sleepers(&s), s.timed[3], s.state[3]), (vec![], false, State::Ready));
+    run(&mut s, 3);
+    assert_eq!(unsafe { s.notify_wait_until(4, 20, 12) }, Timed::Done(4));
+    // A zero timeout (the deadline is now) only tries.
+    assert_eq!(unsafe { s.notify_wait_until(4, 12, 12) }, Timed::TimedOut);
+    assert_eq!((s.state[3], s.notify_waiting[3]), (State::Ready, 0));
+}
+
+// --- event groups ------------------------------------------------------------------------
+
+fn set_bits(s: &mut Sched<6>, id: usize, g: &EventGroup, bits: u32) -> bool {
+    run(s, id);
+    unsafe { s.set_bits(g, bits) }
+}
+
+fn wait_bits(s: &mut Sched<6>, id: usize, g: &EventGroup, mask: u32, flags: u8) -> Option<u32> {
+    run(s, id);
+    unsafe { s.wait_bits(g, mask, flags) }
+}
+
+#[test]
+fn a_waiter_for_any_bit_wakes_on_one_and_a_waiter_for_all_on_the_last() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let g = EventGroup::new();
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b011, 0), None);
+    assert_eq!(wait_bits(&mut s, 3, &g, 0b011, event::ALL), None);
+    assert_eq!(unsafe { g.waiters() }, 2);
+    assert!(!set_bits(&mut s, 1, &g, 0b100));
+    assert_eq!((s.state[2], s.state[3]), (State::Blocked, State::Blocked), "bit 2 is neither's");
+    assert!(!set_bits(&mut s, 1, &g, 0b001));
+    assert_eq!((s.state[2], s.state[3], unsafe { g.waiters() }), (State::Ready, State::Blocked, 1));
+    assert!(!set_bits(&mut s, 1, &g, 0b010));
+    assert_eq!((s.state[3], unsafe { g.waiters() }), (State::Ready, 0));
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b011, 0), Some(0b101), "the bits when it held");
+    assert_eq!(wait_bits(&mut s, 3, &g, 0b011, event::ALL), Some(0b111));
+    assert_eq!(unsafe { g.bits() }, 0b111, "no CLEAR: the bits stay");
+}
+
+#[test]
+fn clear_on_exit_waiters_for_the_same_bit_all_get_it() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let g = EventGroup::new();
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b01, event::CLEAR), None);
+    assert_eq!(wait_bits(&mut s, 3, &g, 0b01, event::CLEAR), None);
+    assert_eq!(wait_bits(&mut s, 4, &g, 0b01, 0), None);
+    assert!(!set_bits(&mut s, 1, &g, 0b11));
+    assert_eq!((s.state[2], s.state[3], s.state[4]), (State::Ready, State::Ready, State::Ready));
+    assert_eq!(unsafe { g.bits() }, 0b10, "cleared after all three were judged");
+    for t in 2..5 {
+        assert_eq!(wait_bits(&mut s, t, &g, 0b01, event::CLEAR), Some(0b11), "task {t}");
+    }
+}
+
+#[test]
+fn a_woken_waiter_gets_the_bits_even_if_they_are_cleared_before_it_runs() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let g = EventGroup::new();
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), None);
+    assert!(!set_bits(&mut s, 1, &g, 0b1));
+    assert_eq!(unsafe { g.clear(0b1) }, 0b1, "a pulse: set, then cleared at once");
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), Some(0b1));
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), None, "used up: the next wait blocks");
+}
+
+#[test]
+fn a_condition_that_already_holds_returns_at_once() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let g = EventGroup::new();
+    assert!(!set_bits(&mut s, 1, &g, 0b1101));
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b0101, event::ALL | event::CLEAR), Some(0b1101));
+    assert_eq!((s.state[2], unsafe { g.bits() }), (State::Ready, 0b1000), "only the mask cleared");
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1001, event::ALL), None, "bit 0 is gone");
+    assert_eq!(unsafe { g.waiters() }, 1);
+}
+
+#[test]
+fn set_bits_says_whether_a_woken_waiter_outranks_the_setter() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let g = EventGroup::new();
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), None);
+    assert!(!set_bits(&mut s, 3, &g, 0b1), "prio 2 doesn't outrank prio 3");
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), Some(0b1));
+    unsafe { g.clear(0b1) };
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), None);
+    assert!(set_bits(&mut s, 1, &g, 0b1), "but it does prio 1");
+}
+
+#[test]
+fn an_event_wait_deadline_leaves_the_group_and_a_set_cancels_it() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let g = EventGroup::new();
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.wait_bits_until(&g, 0b11, event::ALL, 10, 0) }, Timed::Waiting);
+    assert!(!set_bits(&mut s, 1, &g, 0b01));
+    assert!(!tick(&mut s, 1, 10));
+    assert_eq!((s.state[2], unsafe { g.waiters() }, s.timed[2]), (State::Ready, 0, false));
+    assert!(!set_bits(&mut s, 1, &g, 0b10));
+    assert_eq!(s.wait_flags[2] & 4, 0, "too late: nothing saved for it");
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.wait_bits_until(&g, 0b100, 0, 10, 10) }, Timed::TimedOut);
+    // A set that comes first takes the task off the sleeper list.
+    run(&mut s, 3);
+    assert_eq!(unsafe { s.wait_bits_until(&g, 0b100, 0, 20, 11) }, Timed::Waiting);
+    assert!(!set_bits(&mut s, 1, &g, 0b100));
+    assert_eq!((sleepers(&s), s.timed[3], s.state[3]), (vec![], false, State::Ready));
+    run(&mut s, 3);
+    assert_eq!(unsafe { s.wait_bits_until(&g, 0b100, 0, 20, 12) }, Timed::Done(0b111));
+}
+
+#[test]
+fn event_and_notify_waits_share_a_mask_but_not_their_wakes() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let g = EventGroup::new();
+    assert_eq!(wait_bits(&mut s, 2, &g, 0b1, 0), None);
+    assert_eq!(notify_wait(&mut s, 3, 0b1), None);
+    assert!(!notify(&mut s, 1, 2, 0b1));
+    assert_eq!(s.state[2], State::Blocked, "a notify is not an event");
+    assert!(!set_bits(&mut s, 1, &g, 0b1));
+    assert_eq!((s.state[2], s.state[3]), (State::Ready, State::Blocked), "nor a set a notify");
+}

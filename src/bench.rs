@@ -9,9 +9,9 @@
 //!
 //! A tick interrupt lands in roughly one round in twenty and inflates it, so `min` is
 //! the clean number and `max` shows the tick's cost on top. After each batch `pinger`
-//! also times an uncontended semaphore take + give, mutex lock + unlock and queue send +
-//! receive (nobody else wants them, so none of them blocks or switches). The output format is parsed by
-//! `tools/hil.py`; keep them in sync.
+//! also times an uncontended semaphore take + give, mutex lock + unlock, queue send +
+//! receive and a notify to itself + its wait (nobody else wants them, so none of them
+//! blocks or switches). The output format is parsed by `tools/hil.py`; keep them in sync.
 //!
 //! `--features bench-preempt` measures the other way into a switch, the tick. `spin_a`
 //! and `spin_b` share priority 1 and never yield, so only the end of a 5 ms slice can
@@ -89,12 +89,14 @@ extern "C" fn pinger() -> ! {
         .unwrap_infallible();
         let (sem, mutex) = time_locks(overhead);
         let queue = time_queue(overhead);
+        let notify = time_notify(overhead);
         ufmt::uwriteln!(
             &mut serial,
-            "bench: uncontended semaphore take+give min {}, mutex lock+unlock min {}, queue send+receive min {} cycles over {} rounds",
+            "bench: uncontended semaphore take+give min {}, mutex lock+unlock min {}, queue send+receive min {}, notify+wait min {} cycles over {} rounds",
             sem,
             mutex,
             queue,
+            notify,
             ROUNDS
         )
         .unwrap_infallible();
@@ -146,6 +148,20 @@ fn time_queue(overhead: u16) -> u16 {
         queue = queue.min(cycles().wrapping_sub(item).saturating_sub(overhead));
     }
     queue
+}
+
+/// A notify to the running task itself, then its wait for that bit, which finds it set.
+#[inline(never)]
+fn time_notify(overhead: u16) -> u16 {
+    let mut notify = u16::MAX;
+    let me = sched::current();
+    for _ in 0..ROUNDS {
+        let start = cycles();
+        sched::notify(me, 1);
+        sched::notify_wait(1);
+        notify = notify.min(cycles().wrapping_sub(start).saturating_sub(overhead));
+    }
+    notify
 }
 
 extern "C" fn ponger() -> ! {
