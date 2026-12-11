@@ -1467,6 +1467,126 @@ older wake figures moved by one or two of the stamp's 4 µs steps, and the 20 ms
 19.75–19.80 ms in, still inside `ms − 1` to `ms`. Which scan accounts for which step wasn't
 measured. The gates stay where they were.
 
+## Model-based random tests
+
+Each unit test sets up one situation and checks one decision. None of them can find the situation
+nobody thought to write down: a deadline that ends a wait while a priority is lent down a chain, a
+give from an interrupt that wakes the task at the head of the sleeper list, a handover to a timed
+waiter in the tick its deadline comes. `kernel/tests/model.rs` generates sequences like these at
+random and checks the kernel against a small reference model after every step.
+
+**The harness** drives `Sched` the way `src/sched.rs` does. Idle and five tasks (priorities 1 to 4,
+drawn for each run, so equal priorities are common) share two semaphores, three mutexes, a two-item
+queue and an event group. Each step is one of three things:
+
+- **The running task makes a call.** It can sleep, take, give, lock, unlock, send, receive, notify,
+  wait for notification bits, set, wait for or clear event bits, or yield. Half the blocking calls
+  have a deadline: 0 to 5 ticks ahead, or up to 15 for a mutex. Tasks hold mutexes for a while
+  (each call unlocks one with a chance of 15 %), so waits for mutexes pile up into chains. A task
+  that blocked makes its call again when it next runs, as the firmware's wrappers loop.
+- **A tick.** `wake_due` runs when `next_wake` has come, and the 5-tick time slice applies.
+- **An interrupt.** A give, send, notify or set from an interrupt.
+
+Whenever a call says to switch, or the task blocked, the harness picks the next task.
+
+**The model** keeps the same facts in the plainest form: each task's state and what it waits for,
+semaphore counts, mutex owners, the queue as a `VecDeque`, and the event and notification bits. The
+kernel caches some facts: waiter counts, the sorted sleeper list and inherited priorities. The model
+recomputes these every time.
+
+Take inherited priorities. The model starts from each task's own priority, raises it to that of
+every task waiting for a mutex it holds, and repeats until nothing changes. The kernel gets there
+step by step: `lend` when a task starts to wait, `give_back` when a wait times out, and `keep` on
+unlock. The model shares none of that code or its shortcuts.
+
+**After every step** the test checks:
+
+- **The highest-priority Ready task runs.** `pick` takes turns among equals in the documented order.
+  Every switch flag a call returns is exactly "a Ready task now outranks the running (or
+  interrupted) one", so a missed switch and a needless one both fail.
+- **Nothing is lost or woken twice.** These all match the model:
+  - each task's state, wait channel, deadline and wait mask;
+  - each count, owner and waiter count;
+  - the queue's items, in order, each received once;
+  - the event and notification bits;
+  - every value a call returns.
+- **Inherited priorities come back exactly.** Each task's priority equals the model's, no higher and
+  no lower.
+- **The sleeper list is right.** It holds exactly the tasks with a deadline, soonest first across
+  the `u32` wrap, and `next_wake` is never after its head.
+
+**Range of the runs.**
+
+- Runs start at tick 0, just before the `u32` wrap, or just before the signed half-way point.
+- Tasks lock mutexes in index order, so the runs never deadlock.
+- The unit test `the_chain_walk_ends_around_a_deadlock_cycle` covers cycles. A cycle doesn't give
+  up a lent priority when an outside waiter times out. Its tasks are all blocked, so nothing
+  runs at the stale priority. They give it up when one of their own waits times out.
+- The timer table gets its own random test against a sorted list. Due timers come out soonest
+  first, the lowest id among equals, and an auto-reload timer comes out once per period.
+
+**Seeds and reproducibility.**
+
+- The random numbers come from a 64-bit xorshift seeded through splitmix64: about 15 lines and no
+  new dependency.
+- The seeds are fixed (0 to 399, 400 steps each), so CI runs the same 160 000 steps every time.
+  They take about a second.
+- A failure prints the seed and the last 40 calls. `MODEL_SEED=n` replays one seed, and
+  `MODEL_SEED_BASE`, `MODEL_SEEDS` and `MODEL_STEPS` explore other runs.
+
+The test also counts how often it reaches the interesting cases, and fails if any count falls below
+a floor. That way a change to the harness can't quietly stop testing them. The 400 runs reach:
+
+- 11 686 blocked calls, at least 951 of each kind;
+- 3 735 waits ended by their deadline, 1 256 of them waits for a mutex;
+- 1 815 handovers;
+- a lent priority on 41 917 steps, and one lent down a chain on 19 956;
+- 7 925 switch flags;
+- 2 563 items dropped by a send from an interrupt into a full queue.
+
+**What it found in the kernel.** Nothing. Further runs all matched the model at every step:
+
+- 100 000 more seeds of 400 steps;
+- 2 000 seeds of 20 000 steps.
+
+Both were run with the first version of the harness (see below) and again with the final one, 160
+million steps in all.
+
+**Does it notice a broken kernel?** Earlier milestones left 52 deliberate mutations: small,
+plausible bugs in notifications, event groups, timers and the calls from an interrupt. For this test
+26 more break the core: `pick`'s turn-taking, the sleeper list's order across the wrap, `wake_due`
+and `time_out_due`, lending and giving back priorities down a chain, the handover on unlock, the
+queue's wrap, and which tasks a send or receive wakes. Each was applied on its own, and the unit
+tests and the model test (400 seeds) run against it:
+
+| Mutations of | Count | Unit tests | Model test |
+|---|---|---|---|
+| task notifications | 12 | 12 | 11 |
+| event groups | 17 | 17 | 17 |
+| software timers | 11 | 11 | 11 (its timer test) |
+| calls from an interrupt | 12 | 12 | 11 |
+| the core (new) | 26 | 26 (24 before this test) | 26 |
+
+The two the model test misses only change what an interrupt does before the scheduler starts (the
+boot context's priority), which the harness never reaches; unit tests cover both.
+
+The first run of the mutations showed three gaps, all now closed:
+
+- **A free mutex with a deadline that has come.** A `lock_until` that gave up at once instead of
+  taking it passed every unit test; the model test caught it. New unit test:
+  `a_deadline_that_has_come_still_takes_a_free_mutex`.
+- **Giving back a raised priority.** When a wait times out, `give_back` recomputes each owner's
+  priority from its waiters. A version that counted the waiters' own priorities instead of their
+  raised ones passed both. It takes a chain (a task boosted by its own waiter, itself waiting for a
+  mutex) and a timeout of another waiter on the same mutex. In the first harness, with priorities
+  1 to 3, all waits 0 to 5 ticks and each call unlocking a held mutex with a chance of 30 %, about
+  1.5 seeds in 1 000 reached that; none of the 400 in CI did. With priorities 1 to 4, more locking,
+  longer holds and mutex deadlines up to 15 ticks, the first failing seed is 37, and every block of
+  1 000 seeds tried (ten) had one. New unit test:
+  `a_timeout_keeps_what_a_waiter_lends_for_its_own_waiters`.
+- **A give from an interrupt that always reports waiters.** The harness ignored the value, so this
+  cost nothing but a wasted scan. It now checks what `give_from_isr` and `send_from_isr` return.
+
 ## Measuring (M6) and testing (M7)
 
 | Analyser channel (silkscreen) | Mega pin | Signal |
@@ -1513,7 +1633,8 @@ python tools/la.py analyze --inversion target/la/inversion.vcd
 
 # Offline tests for the tools (also run in CI)
 python -m unittest discover -s tools -p "test_*.py"
-# The kernel crate's unit tests, on the PC (also run in CI; see "The kernel crate")
+# The kernel crate's unit tests and model-based random tests, on the PC (also run in CI; see
+# "The kernel crate" and "Model-based random tests")
 cargo test --manifest-path kernel/Cargo.toml --target x86_64-pc-windows-gnu -Zbuild-std=std
 ```
 

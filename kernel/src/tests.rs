@@ -590,6 +590,18 @@ fn a_zero_timeout_only_tries() {
 }
 
 #[test]
+fn a_deadline_that_has_come_still_takes_a_free_mutex() {
+    // Found by the model test (tests/model.rs): only a held mutex can time out, and one
+    // that times out at once lends nothing.
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let m = Mutex::new();
+    assert_eq!(lock_until(&mut s, 1, &m, 5, 5), Timed::Done(()));
+    assert_eq!(unsafe { m.owner() }, 1);
+    assert_eq!(lock_until(&mut s, 2, &m, 5, 5), Timed::TimedOut, "held, and the deadline has come");
+    assert_eq!((s.state[2], unsafe { m.waiters() }, s.prio[1]), (State::Ready, 0, 1));
+}
+
+#[test]
 fn an_early_wake_unlinks_from_the_middle_and_the_last_keeps_next_wake() {
     let mut s = sched([1, 1, 1, 1, 1]);
     let (q, r) = (Queue::<u16, 3>::new(), Queue::<u16, 3>::new());
@@ -675,6 +687,25 @@ fn a_timeout_gives_back_along_the_chain_but_keeps_what_others_lend() {
     assert_eq!(s.prio[2], 1, "task 2: nobody waits for m1 any more");
     assert_eq!(s.prio[1], 2, "task 1: task 4 still waits for m2");
     assert_eq!(unsafe { (m1.waiters(), m2.waiters()) }, (0, 2));
+}
+
+#[test]
+fn a_timeout_keeps_what_a_waiter_lends_for_its_own_waiters() {
+    // Found by the model test (tests/model.rs). Task 1 holds m2; task 2 holds m1 and waits
+    // for m2; task 3 (priority 3) waits for m1, so task 2 runs at 3 and lends 3 to task 1.
+    // Task 4 (priority 4) waits for m2 with a deadline. When it comes, task 1 keeps 3:
+    // task 2 lends its priority as raised by task 3, not its own 1.
+    let mut s = sched([1, 1, 3, 4, 1]);
+    let (m1, m2) = (Mutex::new(), Mutex::new());
+    assert!(lock(&mut s, 1, &m2));
+    assert!(lock(&mut s, 2, &m1));
+    assert!(!lock(&mut s, 2, &m2), "task 2 waits");
+    assert!(!lock(&mut s, 3, &m1), "task 3 waits");
+    assert_eq!((s.prio[1], s.prio[2]), (3, 3));
+    assert_eq!(lock_until(&mut s, 4, &m2, 10, 0), Timed::Waiting);
+    assert_eq!(s.prio[1], 4);
+    tick(&mut s, 5, 10);
+    assert_eq!((s.state[4], s.prio[1], s.prio[2]), (State::Ready, 3, 3));
 }
 
 #[test]
