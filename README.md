@@ -37,15 +37,16 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 
 ## Measured
 
-From hil [run 48855220180](https://github.com/Akkshar/mega-rtos/actions/runs/48855220180) on
-commit 4afaa3b; the rows marked † come from the logic analyser on the same firmware (2026-12-13). The
+From hil [run 49128480329](https://github.com/Akkshar/mega-rtos/actions/runs/49128480329) on
+commit f3783a7; the rows marked † come from the logic analyser (2026-12-13): the demo's on the same
+firmware, the others on `bench-preempt`, which f3783a7 (the timer table) didn't change. The
 board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 | What | Result |
 |---|---|
 | Cooperative switch (`yield_now`, Timer3 cycle counter) | 609 cycles for a round trip of two switches: about **19 µs per switch** |
 | Preemptive switch: tick edge → the next task's own code running † | **31.25 µs** median of 99 (31.08–31.58) |
-| Interrupt latency: tick edge → the tick handler's Rust code running † | 9.0 µs with two busy tasks; 9–12.5 µs, median 11.5, in the demo |
+| Interrupt latency: tick edge → the tick handler's Rust code running † | 9.0 µs with two busy tasks; 9–12.75 µs, median 11.5, in the demo |
 | Tick period † | 1 008.08 µs, σ 0.011 µs |
 | Semaphore take + give, uncontended | 47 cycles |
 | Mutex lock + unlock, uncontended | 70 cycles |
@@ -54,9 +55,9 @@ board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 | Notify → the higher-priority task it wakes running | 52 µs |
 | Give from an interrupt → the task it wakes running | 72 µs |
 | Priority inversion: a high-priority task waits for a lock a low one holds, while a medium one runs | 22 676 µs with a semaphore, **2 184 µs** with the mutex |
-| Software timer: callback after the tick it expires on | 104 µs at most |
+| Software timer: callback after the tick it expires on | 96 µs at most |
 | Demo with six tasks: CPU busy, tick interrupts | 1.22 %; 18 per second instead of 1 000 (tickless) |
-| Demo image | 21 462 B flash (8.2 %), 3 062 B RAM (37.4 %) |
+| Demo image | 21 544 B flash (8.2 %), 3 068 B RAM (37.5 %) |
 
 ## How it's tested
 
