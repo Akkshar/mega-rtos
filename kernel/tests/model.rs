@@ -29,8 +29,8 @@
 //! seed, and `MODEL_SEED_BASE` / `MODEL_SEEDS` / `MODEL_STEPS` choose other runs to explore.
 
 use kernel::{
-    event, passed, Due, EventGroup, Mutex, Queue, RecursiveMutex, Sched, Semaphore, State, Timed,
-    Timers, Watch, IDLE, NONE,
+    event, passed, Due, EventGroup, Mutex, Queue, RecursiveMutex, Sched, Semaphore, State, StreamBuffer,
+    Timed, Timers, Watch, IDLE, NONE,
 };
 use std::collections::VecDeque;
 use std::ptr::null;
@@ -40,6 +40,8 @@ const N: usize = 6;
 const SEMS: usize = 2;
 const MUTEXES: usize = 3;
 const QCAP: usize = 2;
+/// The stream buffer's size; its trigger level is drawn for each run.
+const SCAP: usize = 6;
 /// Ticks per time slice, as in the firmware (`sched::SLICE`).
 const SLICE: u8 = 5;
 
@@ -85,6 +87,10 @@ enum Wait {
     Recv,
     /// In `send`: the queue was full.
     Send,
+    /// In `stream_receive`: the stream buffer was empty.
+    StreamRecv,
+    /// In `stream_send`: the stream buffer was full.
+    StreamSend,
     /// In `notify_wait`, for these bits.
     Notify(u32),
     /// In `wait_bits`, for this mask with these flags.
@@ -107,6 +113,7 @@ struct Model {
     /// The owner's locks of a recursive mutex beyond the first.
     again: [u8; MUTEXES],
     queue: VecDeque<u16>,
+    stream: VecDeque<u8>,
     bits: u32,
     /// The bits a `set_bits` woke the task with, until its `wait_bits` returns them.
     got: [Option<u32>; N],
@@ -179,6 +186,10 @@ enum Doing {
     Lock(usize, Option<u32>),
     Send(u16, Option<u32>),
     Receive(Option<u32>),
+    /// The next byte to send and how many are left of the call.
+    StreamSend(u8, usize, Option<u32>),
+    /// The size of the buffer it reads into.
+    StreamReceive(usize, Option<u32>),
     NotifyWait(u32, Option<u32>),
     WaitBits(u32, u8, Option<u32>),
 }
@@ -188,7 +199,7 @@ enum Doing {
 #[derive(Default, Debug)]
 struct Seen {
     /// Blocked calls, by what they waited for (the order of `Wait`).
-    blocked: [u32; 6],
+    blocked: [u32; 8],
     /// Waits ended by their deadline.
     timeouts: u32,
     /// Waits for a mutex ended by their deadline while the mutex was held.
@@ -205,6 +216,8 @@ struct Seen {
     dropped: u32,
     /// Locks and unlocks of a recursive mutex by the task already holding it.
     relocks: u32,
+    /// Stream buffer sends that fitted only in part, from tasks and interrupts.
+    cut: u32,
 }
 
 struct World {
@@ -216,6 +229,10 @@ struct World {
     /// through the plain ones, on the `Mutex` inside.
     recursive: [bool; MUTEXES],
     q: Queue<u16, QCAP>,
+    sb: StreamBuffer<SCAP>,
+    trigger: usize,
+    /// The next byte to go into `sb`: they count up, so a lost or repeated one shows.
+    next_byte: u8,
     g: EventGroup,
     m: Model,
     doing: [Doing; N],
@@ -263,11 +280,13 @@ impl World {
             owner: [None; MUTEXES],
             again: [0; MUTEXES],
             queue: VecDeque::new(),
+            stream: VecDeque::new(),
             bits: 0,
             got: [None; N],
             notified: [0; N],
         };
         let recursive = [(); MUTEXES].map(|_| rng.chance(50));
+        let trigger = 1 + rng.below(SCAP as u64) as usize;
         // Boxed before any address is taken: wait channels and `wants` point into it.
         let mut w = Box::new(World {
             seen: Seen::default(),
@@ -276,6 +295,9 @@ impl World {
             mutexes: [RecursiveMutex::new(), RecursiveMutex::new(), RecursiveMutex::new()],
             recursive,
             q: Queue::new(),
+            sb: StreamBuffer::new(trigger),
+            trigger,
+            next_byte: 0,
             g: EventGroup::new(),
             m,
             doing: [Doing::Nothing; N],
@@ -307,6 +329,8 @@ impl World {
             Wait::Send => 3,
             Wait::Notify(_) => 4,
             Wait::Event(..) => 5,
+            Wait::StreamRecv => 6,
+            Wait::StreamSend => 7,
         };
         self.seen.blocked[kind] += 1;
     }
@@ -399,7 +423,24 @@ impl World {
     }
 
     fn interrupt(&mut self) {
-        match self.rng.below(4) {
+        match self.rng.below(5) {
+            4 => {
+                let len = 1 + self.rng.below(3) as usize;
+                let data = self.bytes(self.next_byte, len);
+                let n = len.min(SCAP - self.m.stream.len());
+                self.next_byte = self.next_byte.wrapping_add(n as u8);
+                self.m.stream.extend(&data[..n]);
+                let woke = self.m.stream.len() >= self.trigger && !self.m.waiting(Wait::StreamRecv).is_empty();
+                if woke {
+                    self.m.wake_all(Wait::StreamRecv);
+                }
+                let r = unsafe { self.s.stream_send_from_isr(&self.sb, &data) };
+                self.note(format!("isr stream send {data:?} -> {r:?}"));
+                assert_eq!(r, (n, woke), "stream_send_from_isr: bytes in, and whether a reader is to be woken");
+                self.seen.cut += (n < len) as u32;
+                let flag = r.1 && self.s.wake_from_isr(self.sb.not_empty());
+                self.switch_if("stream_send_from_isr", flag);
+            }
             0 => {
                 let i = self.rng.below(SEMS as u64) as usize;
                 let waiting = !self.m.waiting(Wait::Sem(i)).is_empty();
@@ -468,6 +509,8 @@ impl World {
             Doing::Take(i, d) => self.take(i, d),
             Doing::Send(item, d) => self.send(item, d),
             Doing::Receive(d) => self.receive(d),
+            Doing::StreamSend(first, left, d) => self.stream_send(first, left, d),
+            Doing::StreamReceive(max, d) => self.stream_receive(max, d),
             Doing::NotifyWait(mask, d) => self.notify_wait(mask, d),
             Doing::WaitBits(mask, flags, d) => self.wait_bits(mask, flags, d),
         }
@@ -484,7 +527,18 @@ impl World {
             let i = held[self.rng.below(held.len() as u64) as usize];
             return self.unlock(i);
         }
-        match self.rng.below(16) {
+        match self.rng.below(18) {
+            15 => {
+                // Up to more than fits, so some sends have to wait part way through.
+                let len = 1 + self.rng.below(SCAP as u64 + 2) as usize;
+                let d = self.maybe_deadline();
+                self.stream_send(self.next_byte, len, d);
+            }
+            16 => {
+                let max = 1 + self.rng.below(SCAP as u64) as usize;
+                let d = self.maybe_deadline();
+                self.stream_receive(max, d);
+            }
             0 => {
                 let d = self.now.wrapping_add(1 + self.rng.below(4) as u32);
                 self.note(format!("sleep until {d}"));
@@ -725,6 +779,106 @@ impl World {
         }
     }
 
+    fn bytes(&self, first: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|k| first.wrapping_add(k as u8)).collect()
+    }
+
+    /// One call of the firmware's send loop: `left` bytes from `first`. A task that waits
+    /// calls again with what is left, and those bytes may by then follow another writer's.
+    fn stream_send(&mut self, first: u8, left: usize, d: Option<u32>) {
+        let me = self.me();
+        let data = self.bytes(first, left);
+        let n = left.min(SCAP - self.m.stream.len());
+        self.m.stream.extend(&data[..n]);
+        if first == self.next_byte {
+            self.next_byte = self.next_byte.wrapping_add(left as u8);
+        }
+        if self.m.stream.len() >= self.trigger {
+            self.m.wake_all(Wait::StreamRecv);
+        }
+        let late = d.is_some_and(|d| passed(self.now, d));
+        let (sent, r) = match d {
+            None => {
+                let (sent, switch) = unsafe { self.s.stream_send(&self.sb, &data) };
+                self.note(format!("stream send {data:?} -> {sent}, {switch}"));
+                if n < left {
+                    assert!(switch, "stream_send: blocked without asking to switch");
+                    (sent, Timed::Waiting)
+                } else {
+                    (sent, Timed::Done(switch))
+                }
+            }
+            Some(d) => {
+                let r = unsafe { self.s.stream_send_until(&self.sb, &data, d, self.now) };
+                self.note(format!("stream send {data:?} until {d} -> {r:?}"));
+                r
+            }
+        };
+        assert_eq!(sent, n, "stream_send: as much as fits");
+        self.seen.cut += (n < left) as u32;
+        match r {
+            Timed::Done(flag) => {
+                assert!(n == left || (late && n > 0), "stream_send_until: done with bytes left and time to wait");
+                self.doing[me] = Doing::Nothing;
+                self.switch_if("stream_send", flag);
+            }
+            Timed::TimedOut => {
+                assert!(n == 0 && late, "stream_send_until: timed out early, or after sending");
+                self.doing[me] = Doing::Nothing;
+            }
+            Timed::Waiting => {
+                assert!(n < left && !late, "stream_send: waited although all went in, or past the deadline");
+                self.blocked_on(me, Wait::StreamSend, d);
+                self.doing[me] = Doing::StreamSend(first.wrapping_add(n as u8), left - n, d);
+                self.switch();
+            }
+        }
+    }
+
+    fn stream_receive(&mut self, max: usize, d: Option<u32>) {
+        let me = self.me();
+        let n = max.min(self.m.stream.len());
+        let front: Vec<u8> = self.m.stream.drain(..n).collect();
+        if n > 0 {
+            self.m.wake_all(Wait::StreamSend);
+        }
+        let mut buf = vec![0; max];
+        let r = match d {
+            None => {
+                let r = unsafe { self.s.stream_receive(&self.sb, &mut buf) };
+                self.note(format!("stream receive {max} -> {r:?}"));
+                match r {
+                    Some(x) => Timed::Done(x),
+                    None => Timed::Waiting,
+                }
+            }
+            Some(d) => {
+                let r = unsafe { self.s.stream_receive_until(&self.sb, &mut buf, d, self.now) };
+                self.note(format!("stream receive {max} until {d} -> {r:?}"));
+                r
+            }
+        };
+        match r {
+            Timed::Done((got, flag)) => {
+                assert!(n > 0, "stream_receive: returned with nothing");
+                assert_eq!(buf[..got], front[..], "stream_receive: the oldest bytes, each one once");
+                self.doing[me] = Doing::Nothing;
+                self.switch_if("stream_receive", flag);
+            }
+            Timed::TimedOut => {
+                assert!(n == 0 && d.is_some_and(|d| passed(self.now, d)), "stream_receive_until: timed out early");
+                self.doing[me] = Doing::Nothing;
+            }
+            Timed::Waiting => {
+                assert!(n == 0, "stream_receive: waited although {front:?} was there");
+                assert!(!d.is_some_and(|d| passed(self.now, d)), "stream_receive_until: waited past its deadline");
+                self.blocked_on(me, Wait::StreamRecv, d);
+                self.doing[me] = Doing::StreamReceive(max, d);
+                self.switch();
+            }
+        }
+    }
+
     fn receive(&mut self, d: Option<u32>) {
         let me = self.me();
         let front = self.m.queue.pop_front();
@@ -887,6 +1041,8 @@ impl World {
             Wait::Mutex(i) => self.mutexes[i].mutex().chan(),
             Wait::Recv => self.q.not_empty(),
             Wait::Send => self.q.not_full(),
+            Wait::StreamRecv => self.sb.not_empty(),
+            Wait::StreamSend => self.sb.not_full(),
             Wait::Notify(_) => self.s.notify_chan(t),
             Wait::Event(..) => self.g.chan(),
         }
@@ -951,6 +1107,9 @@ impl World {
             assert_eq!(self.q.len() as usize, m.queue.len(), "queue: length");
             let qw = (self.count(|w| w == Wait::Recv), self.count(|w| w == Wait::Send));
             assert_eq!(self.q.waiters(), qw, "queue: (receivers, senders)");
+            assert_eq!(self.sb.len() as usize, m.stream.len(), "stream buffer: length");
+            let sw = (self.count(|w| w == Wait::StreamRecv), self.count(|w| w == Wait::StreamSend));
+            assert_eq!(self.sb.waiters(), sw, "stream buffer: (receivers, senders)");
             assert_eq!(self.g.bits(), m.bits, "event bits");
             assert_eq!(self.g.waiters(), self.count(|w| matches!(w, Wait::Event(..))), "event waiters");
         }
@@ -1025,7 +1184,7 @@ fn random_runs_match_the_model() {
             }
         }
         let s = &w.seen;
-        for k in 0..6 {
+        for k in 0..8 {
             all.blocked[k] += s.blocked[k];
         }
         all.timeouts += s.timeouts;
@@ -1036,12 +1195,13 @@ fn random_runs_match_the_model() {
         all.switches += s.switches;
         all.dropped += s.dropped;
         all.relocks += s.relocks;
+        all.cut += s.cut;
     }
     println!("{all:?}");
     // The full run must reach every case; a single replayed seed needn't.
     if seeds().count() >= 100 {
         assert!(all.blocked.iter().all(|&b| b >= 100), "too few blocked calls of some kind: {all:?}");
-        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped, all.relocks];
+        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped, all.relocks, all.cut];
         assert!(floors.iter().all(|&n| n >= 50), "a case is barely reached: {all:?}");
     }
 }

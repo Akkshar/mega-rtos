@@ -1141,3 +1141,112 @@ fn a_timer_started_from_an_interrupt_wakes_the_daemon_from_its_timed_wait() {
     t.stop(1);
     assert_eq!(t.pop_due(17), Due::At(50));
 }
+
+// --- stream buffers ------------------------------------------------------------------
+
+fn stream_send<const C: usize>(s: &mut Sched<6>, id: usize, sb: &StreamBuffer<C>, data: &[u8]) -> (usize, bool) {
+    run(s, id);
+    unsafe { s.stream_send(sb, data) }
+}
+
+/// The bytes `id` got, and the switch flag; None if it has to wait.
+fn stream_receive<const C: usize>(s: &mut Sched<6>, id: usize, sb: &StreamBuffer<C>, max: usize) -> Option<(Vec<u8>, bool)> {
+    run(s, id);
+    let mut buf = vec![0; max];
+    let got = unsafe { s.stream_receive(sb, &mut buf) };
+    got.map(|(n, switch)| (buf[..n].to_vec(), switch))
+}
+
+#[test]
+fn a_waiting_reader_is_woken_at_the_trigger_level_not_before() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let sb = StreamBuffer::<8>::new(4);
+    assert_eq!(stream_receive(&mut s, 2, &sb, 8), None, "empty: task 2 waits");
+    assert_eq!((s.state[2], s.waiting_on[2], unsafe { sb.waiters() }), (State::Blocked, sb.not_empty(), (1, 0)));
+    assert_eq!(stream_send(&mut s, 1, &sb, &[1, 2, 3]), (3, false), "3 of 4: it sleeps on");
+    assert_eq!(s.state[2], State::Blocked);
+    assert_eq!(stream_send(&mut s, 1, &sb, &[4]), (1, true), "the 4th: task 2 outranks task 1");
+    assert_eq!((s.state[2], unsafe { sb.waiters() }), (State::Ready, (0, 0)));
+    assert_eq!(stream_receive(&mut s, 2, &sb, 8), Some((vec![1, 2, 3, 4], false)));
+    // A send with a deadline wakes the reader too.
+    assert_eq!(stream_receive(&mut s, 2, &sb, 8), None);
+    run(&mut s, 1);
+    assert_eq!(unsafe { s.stream_send_until(&sb, &[5, 6, 7, 8], 100, 0) }, (4, Timed::Done(true)));
+    assert_eq!(s.state[2], State::Ready);
+}
+
+#[test]
+fn a_reader_takes_what_there_is_without_waiting_for_the_trigger_level() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let sb = StreamBuffer::<8>::new(4);
+    stream_send(&mut s, 1, &sb, &[1, 2]);
+    assert_eq!(stream_receive(&mut s, 2, &sb, 8), Some((vec![1, 2], false)));
+    assert_eq!(stream_receive(&mut s, 2, &sb, 0), Some((vec![], false)), "an empty buffer for it: nothing to wait for");
+}
+
+#[test]
+fn a_writer_waits_on_a_full_stream_buffer_and_the_bytes_stay_in_order() {
+    let mut s = sched([3, 1, 1, 1, 1]);
+    let sb = StreamBuffer::<4>::new(1);
+    let data = [1, 2, 3, 4, 5, 6, 7];
+    assert_eq!(stream_send(&mut s, 1, &sb, &data), (4, true), "4 fit; task 1 waits with 3 left");
+    assert_eq!((s.state[1], s.waiting_on[1], unsafe { sb.waiters() }), (State::Blocked, sb.not_full(), (0, 1)));
+    assert_eq!(stream_receive(&mut s, 2, &sb, 2), Some((vec![1, 2], true)), "room: task 1 (3) outranks task 2");
+    assert_eq!(s.state[1], State::Ready);
+    assert_eq!(stream_send(&mut s, 1, &sb, &data[4..]), (2, true), "2 more fit: it waits with one left");
+    assert_eq!(stream_receive(&mut s, 2, &sb, 8), Some((vec![3, 4, 5, 6], true)), "across the wrap");
+    assert_eq!(stream_send(&mut s, 1, &sb, &data[6..]), (1, false));
+    assert_eq!(stream_receive(&mut s, 2, &sb, 8), Some((vec![7], false)));
+}
+
+#[test]
+fn a_stream_receive_times_out_empty_or_takes_what_arrived_below_the_level() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let sb = StreamBuffer::<8>::new(4);
+    let mut buf = [0; 8];
+    run(&mut s, 2);
+    assert!(matches!(unsafe { s.stream_receive_until(&sb, &mut buf, 0, 0) }, Timed::TimedOut), "the time has come");
+    assert!(matches!(unsafe { s.stream_receive_until(&sb, &mut buf, 5, 0) }, Timed::Waiting));
+    stream_send(&mut s, 1, &sb, &[1, 2]);
+    unsafe { s.wake_due(5, 1) };
+    assert_eq!((s.state[2], unsafe { sb.waiters() }), (State::Ready, (0, 0)), "timed out below the level");
+    run(&mut s, 2);
+    assert!(matches!(unsafe { s.stream_receive_until(&sb, &mut buf, 5, 5) }, Timed::Done((2, false))));
+    assert_eq!(buf[..2], [1, 2]);
+}
+
+#[test]
+fn a_stream_send_times_out_with_part_of_it_sent() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let sb = StreamBuffer::<4>::new(1);
+    run(&mut s, 1);
+    assert!(matches!(unsafe { s.stream_send_until(&sb, &[1, 2, 3, 4, 5, 6], 5, 0) }, (4, Timed::Waiting)));
+    unsafe { s.wake_due(5, 1) };
+    assert_eq!((s.state[1], unsafe { sb.waiters() }), (State::Ready, (0, 0)));
+    run(&mut s, 1);
+    assert!(matches!(unsafe { s.stream_send_until(&sb, &[5, 6], 5, 5) }, (0, Timed::TimedOut)));
+    assert_eq!(stream_receive(&mut s, 2, &sb, 1), Some((vec![1], false)));
+    run(&mut s, 1);
+    assert!(matches!(unsafe { s.stream_send_until(&sb, &[5, 6], 5, 5) }, (1, Timed::Done(false))), "late, but one fits");
+}
+
+#[test]
+fn a_stream_send_from_an_interrupt_drops_what_does_not_fit_and_asks_for_the_wake() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let sb = StreamBuffer::<4>::new(3);
+    assert_eq!(stream_receive(&mut s, 2, &sb, 4), None);
+    run(&mut s, 1);
+    assert_eq!(unsafe { s.stream_send_from_isr(&sb, &[1, 2]) }, (2, false), "below the level");
+    assert_eq!(unsafe { s.stream_send_from_isr(&sb, &[3, 4, 5]) }, (2, true));
+    assert_eq!((s.state[1], s.state[2]), (State::Ready, State::Blocked), "the handler wakes it, not this call");
+    assert!(s.wake_from_isr(sb.not_empty()), "task 2 outranks the interrupted task 1");
+    assert_eq!(s.state[2], State::Ready);
+    assert_eq!(unsafe { s.stream_send_from_isr(&sb, &[9]) }, (0, false), "full: dropped");
+    assert_eq!(stream_receive(&mut s, 2, &sb, 4), Some((vec![1, 2, 3, 4], false)));
+}
+
+#[test]
+#[should_panic(expected = "trigger level")]
+fn a_trigger_level_above_the_size_is_caught() {
+    let _ = StreamBuffer::<4>::new(5);
+}

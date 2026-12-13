@@ -157,6 +157,10 @@ PRIMS_RECURSIVE = re.compile(
     r"prims: recursive mutex locked again by its owner (yes|no), waiter lent priority 3 (yes|no), "
     r"still so after two of three unlocks (yes|no), handed over at the third and freed (yes|no)"
 )
+PRIMS_STREAM = re.compile(
+    r"prims: stream buffer slept to the trigger level (yes|no), took 2 bytes below it at its timeout (yes|no), "
+    r"passed 20 bytes through 8 in order (yes|no), woke for 4 from an interrupt (yes|no) after (\d+) us"
+)
 PRIMS_TIMERS = re.compile(
     r"prims: timers (\d+) runs of 100, late max (\d+) us, stopped (yes|no); "
     r"one-shot once (yes|no) after (\d+) us; earlier start woke the daemon (yes|no) after (\d+) us"
@@ -507,6 +511,7 @@ def check_prims(lines, gates=GATES):
     notify = [m for m in map(PRIMS_NOTIFY.search, lines) if m]
     events = [m for m in map(PRIMS_EVENTS.search, lines) if m]
     recursive = [m for m in map(PRIMS_RECURSIVE.search, lines) if m]
+    stream = [m for m in map(PRIMS_STREAM.search, lines) if m]
     timers = [m for m in map(PRIMS_TIMERS.search, lines) if m]
     edge = [m for m in map(PRIMS_EDGE.search, lines) if m]
     isr = [m for m in map(PRIMS_ISR.search, lines) if m]
@@ -517,7 +522,8 @@ def check_prims(lines, gates=GATES):
     ms = {int(m[5]) for m in notify} | {int(m[4]) for m in events}
     ms = ms.pop() if len(ms) == 1 else None
     metrics = {
-        "rounds": min(len(notify), len(events), len(recursive), len(timers), len(edge), len(isr)),
+        "rounds": min(len(notify), len(events), len(recursive), len(stream), len(timers), len(edge), len(isr)),
+        "stream_isr_wake_us": [f(int(m[5]) for m in stream) for f in (min, max)] if stream else None,
         "notify_wake_us": span(nums(notify, 3)),
         "semaphore_wake_us": span(nums(notify, 4)),
         "timeout_ms": ms,
@@ -560,6 +566,10 @@ def check_prims(lines, gates=GATES):
         "recursive mutex: a waiter lends its priority": every(recursive, 2),
         "recursive mutex: held until the last unlock": every(recursive, 3),
         "recursive mutex: then handed over, and freed by its new owner": every(recursive, 4),
+        "stream buffer: a reader sleeps until the trigger level": every(stream, 1),
+        "stream buffer: below it, the timeout hands over what there is": every(stream, 2),
+        "stream buffer: more than it holds goes through in order": every(stream, 3),
+        "stream buffer: bytes from an interrupt wake the reader": every(stream, 4),
         "timers: exactly 100 runs of the 10 ms timer": metrics["timer_runs"] == [100],
         f"timers: late <= {late} us": bool(timers) and metrics["timer_late_us_max"] <= late,
         "timers: a stopped timer stays stopped": every(timers, 3),

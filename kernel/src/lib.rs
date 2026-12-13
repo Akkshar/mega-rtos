@@ -796,6 +796,149 @@ impl<const N: usize> Sched<N> {
         Timed::Waiting
     }
 
+    /// The current task puts as much of `data` into `sb` as fits. `(n, switch)`: `n` bytes
+    /// went in, and `switch` says to switch away, because a woken reader outranks the
+    /// current task or because, with `n` short of `data.len()`, the buffer is full and the
+    /// current task is now blocked until a receive makes room. The caller then switches and
+    /// calls again with the rest.
+    ///
+    /// # Safety
+    /// As for `send`.
+    #[inline(always)]
+    pub unsafe fn stream_send<const C: usize>(&mut self, sb: &StreamBuffer<C>, data: &[u8]) -> (usize, bool) {
+        unsafe {
+            let n = sb.try_send(data);
+            let mut switch = self.wake_reader(sb);
+            if n < data.len() {
+                *sb.senders.get() += 1;
+                self.block(sb.not_full());
+                switch = true;
+            }
+            (n, switch)
+        }
+    }
+
+    /// `stream_send` with a deadline. `(n, outcome)`, with `n` the bytes that went in on
+    /// this call: `Done(switch)` when there is nothing more to wait for (all of `data` is
+    /// in, or some of it is and tick `deadline` has come at tick `now`); `TimedOut` if the
+    /// deadline has come and nothing fits; otherwise `Waiting`, blocked until a receive or
+    /// the deadline, and the caller switches away and calls again with the rest.
+    ///
+    /// # Safety
+    /// As for `send`.
+    #[inline(always)]
+    pub unsafe fn stream_send_until<const C: usize>(
+        &mut self,
+        sb: &StreamBuffer<C>,
+        data: &[u8],
+        deadline: u32,
+        now: u32,
+    ) -> (usize, Timed<bool>) {
+        unsafe {
+            let n = sb.try_send(data);
+            let switch = self.wake_reader(sb);
+            if n == data.len() {
+                return (n, Timed::Done(switch));
+            }
+            if passed(now, deadline) {
+                return (n, if n == 0 { Timed::TimedOut } else { Timed::Done(switch) });
+            }
+            *sb.senders.get() += 1;
+            self.block_until(sb.not_full(), deadline);
+            (n, Timed::Waiting)
+        }
+    }
+
+    /// The current task takes up to `buf.len()` bytes from the front of `sb`, however far
+    /// below the trigger level it is. `Some((n, switch))`, with `switch` true if making
+    /// room woke a sender that outranks the current task. `None` if `sb` is empty: the task
+    /// is now blocked until the trigger level is reached, and the caller switches away and
+    /// calls again once woken.
+    ///
+    /// # Safety
+    /// As for `receive`.
+    #[inline(always)]
+    pub unsafe fn stream_receive<const C: usize>(
+        &mut self,
+        sb: &StreamBuffer<C>,
+        buf: &mut [u8],
+    ) -> Option<(usize, bool)> {
+        unsafe {
+            if *sb.len.get() == 0 && !buf.is_empty() {
+                *sb.receivers.get() += 1;
+                self.block(sb.not_empty());
+                return None;
+            }
+            Some(self.take_bytes(sb, buf))
+        }
+    }
+
+    /// `stream_receive` with a deadline: `Done((n, switch))`, as `stream_receive` returns
+    /// them; `TimedOut` if `sb` is empty and tick `deadline` has come at tick `now`;
+    /// otherwise `Waiting`. A reader that times out below the trigger level calls again and
+    /// takes what there is.
+    ///
+    /// # Safety
+    /// As for `receive`.
+    #[inline(always)]
+    pub unsafe fn stream_receive_until<const C: usize>(
+        &mut self,
+        sb: &StreamBuffer<C>,
+        buf: &mut [u8],
+        deadline: u32,
+        now: u32,
+    ) -> Timed<(usize, bool)> {
+        unsafe {
+            if *sb.len.get() == 0 && !buf.is_empty() {
+                if passed(now, deadline) {
+                    return Timed::TimedOut;
+                }
+                *sb.receivers.get() += 1;
+                self.block_until(sb.not_empty(), deadline);
+                return Timed::Waiting;
+            }
+            Timed::Done(self.take_bytes(sb, buf))
+        }
+    }
+
+    /// For interrupt handlers: puts as much of `data` as fits into `sb` without ever
+    /// waiting (FreeRTOS's `xStreamBufferSendFromISR`). `(n, wake)`: the rest is dropped.
+    /// `wake` is true if a reader was waiting and the trigger level is now reached; it is no
+    /// longer counted, and the handler wakes it with `wake_from_isr(sb.not_empty())`, as
+    /// after `send_from_isr`.
+    ///
+    /// # Safety
+    /// As for `send_from_isr`.
+    #[inline(always)]
+    pub unsafe fn stream_send_from_isr<const C: usize>(
+        &mut self,
+        sb: &StreamBuffer<C>,
+        data: &[u8],
+    ) -> (usize, bool) {
+        unsafe {
+            let n = sb.try_send(data);
+            if *sb.len.get() < sb.trigger || *sb.receivers.get() == 0 {
+                return (n, false);
+            }
+            *sb.receivers.get() = 0;
+            (n, true)
+        }
+    }
+
+    /// Wakes the waiting reader once the trigger level is reached.
+    #[inline(always)]
+    unsafe fn wake_reader<const C: usize>(&mut self, sb: &StreamBuffer<C>) -> bool {
+        unsafe { *sb.len.get() >= sb.trigger && self.wake_waiters(&sb.receivers) }
+    }
+
+    #[inline(always)]
+    unsafe fn take_bytes<const C: usize>(&mut self, sb: &StreamBuffer<C>, buf: &mut [u8]) -> (usize, bool) {
+        unsafe {
+            let n = sb.try_receive(buf);
+            (n, n > 0 && self.wake_waiters(&sb.senders))
+        }
+    }
+
     /// For interrupt handlers: puts `item` at the back of `q` without ever waiting
     /// (FreeRTOS's `xQueueSendFromISR`). An interrupt is not a task. It can't block, and
     /// `current` is whichever task it happened to interrupt, so unlike `send` this never
@@ -1478,6 +1621,113 @@ impl<T: Copy, const C: usize> Queue<T, C> {
 impl<T: Copy, const C: usize> Default for Queue<T, C> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A first-in, first-out buffer of up to `C` bytes, written and read in pieces of any size
+/// (FreeRTOS's stream buffers): a `Queue` of bytes would copy one at a time and wake its
+/// reader for each. A reader that finds it empty sleeps until it holds the trigger level;
+/// a writer that finds it full sleeps until there is room. [`Sched::stream_send`] and
+/// [`Sched::stream_receive`] do the blocking.
+///
+/// One writer and one reader, as in FreeRTOS: with more, their pieces interleave.
+pub struct StreamBuffer<const C: usize> {
+    bytes: UnsafeCell<[u8; C]>,
+    head: UnsafeCell<u8>,
+    tail: UnsafeCell<u8>,
+    len: UnsafeCell<u8>,
+    trigger: u8,
+    /// How many tasks are blocked waiting for bytes and for room, and, as in `Queue`, the
+    /// two wait channels.
+    receivers: UnsafeCell<u8>,
+    senders: UnsafeCell<u8>,
+}
+
+// SAFETY: every field is only touched with interrupts off (the `unsafe` methods say so).
+unsafe impl<const C: usize> Sync for StreamBuffer<C> {}
+
+impl<const C: usize> StreamBuffer<C> {
+    /// `trigger` is how many bytes it takes to wake a sleeping reader, 1 to `C`.
+    pub const fn new(trigger: usize) -> Self {
+        const { assert!(C >= 1 && C <= u8::MAX as usize, "a stream buffer holds 1 to 255 bytes") };
+        assert!(trigger >= 1 && trigger <= C, "a trigger level is 1 byte to the buffer's size");
+        StreamBuffer {
+            bytes: UnsafeCell::new([0; C]),
+            head: UnsafeCell::new(0),
+            tail: UnsafeCell::new(0),
+            len: UnsafeCell::new(0),
+            trigger: trigger as u8,
+            receivers: UnsafeCell::new(0),
+            senders: UnsafeCell::new(0),
+        }
+    }
+
+    /// The wait channel of tasks waiting for bytes.
+    pub fn not_empty(&self) -> *const () {
+        self.receivers.get() as *const ()
+    }
+
+    /// The wait channel of tasks waiting for room.
+    pub fn not_full(&self) -> *const () {
+        self.senders.get() as *const ()
+    }
+
+    /// Copies as much of `data` to the back as fits, and returns how much.
+    ///
+    /// # Safety
+    /// Nothing else may touch the buffer meanwhile (on the AVR: interrupts off).
+    #[inline(always)]
+    pub unsafe fn try_send(&self, data: &[u8]) -> usize {
+        unsafe {
+            let len = *self.len.get() as usize;
+            let n = data.len().min(C - len);
+            let mut tail = *self.tail.get() as usize;
+            for &byte in &data[..n] {
+                assert_unchecked(tail < C);
+                (*self.bytes.get())[tail] = byte;
+                tail = if tail + 1 == C { 0 } else { tail + 1 };
+            }
+            *self.tail.get() = tail as u8;
+            *self.len.get() = (len + n) as u8;
+            n
+        }
+    }
+
+    /// Moves up to `buf.len()` bytes from the front into `buf`, and returns how many.
+    ///
+    /// # Safety
+    /// As for `try_send`.
+    #[inline(always)]
+    pub unsafe fn try_receive(&self, buf: &mut [u8]) -> usize {
+        unsafe {
+            let len = *self.len.get() as usize;
+            let n = buf.len().min(len);
+            let mut head = *self.head.get() as usize;
+            for byte in &mut buf[..n] {
+                assert_unchecked(head < C);
+                *byte = (*self.bytes.get())[head];
+                head = if head + 1 == C { 0 } else { head + 1 };
+            }
+            *self.head.get() = head as u8;
+            *self.len.get() = (len - n) as u8;
+            n
+        }
+    }
+
+    /// How many bytes it holds (for tests).
+    ///
+    /// # Safety
+    /// Nothing else may touch the buffer meanwhile.
+    pub unsafe fn len(&self) -> u8 {
+        unsafe { *self.len.get() }
+    }
+
+    /// How many tasks wait for bytes and for room (for tests).
+    ///
+    /// # Safety
+    /// Nothing else may touch the buffer meanwhile.
+    pub unsafe fn waiters(&self) -> (u8, u8) {
+        unsafe { (*self.receivers.get(), *self.senders.get()) }
     }
 }
 

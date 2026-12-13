@@ -38,18 +38,20 @@ bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer r
 """
 
 # A real run from 2026-12-10 (with the calls from an interrupt, stop round first), its
-# first two rounds.
+# first two rounds; the recursive mutex and stream buffer lines are from 2026-12-13.
 PRIMS_LOG = """\
 mega-rtos prims: 8 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 56 us), 20 ms timeout after 19792 us
 prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19748 us
 prims: recursive mutex locked again by its owner yes, waiter lent priority 3 yes, still so after two of three unlocks yes, handed over at the third and freed yes
+prims: stream buffer slept to the trigger level yes, took 2 bytes below it at its timeout yes, passed 20 bytes through 8 in order yes, woke for 4 from an interrupt yes after 92 us
 prims: timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; earlier start woke the daemon yes after 15052 us
 prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
 prims: from an interrupt, now() 3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times
 prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 52 us), 20 ms timeout after 19796 us
 prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19748 us
 prims: recursive mutex locked again by its owner yes, waiter lent priority 3 yes, still so after two of three unlocks yes, handed over at the third and freed yes
+prims: stream buffer slept to the trigger level yes, took 2 bytes below it at its timeout yes, passed 20 bytes through 8 in order yes, woke for 4 from an interrupt yes after 92 us
 prims: timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; earlier start woke the daemon yes after 15052 us
 prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
 prims: from an interrupt, now() 3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times
@@ -391,6 +393,7 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["semaphore_wake_us"], [52, 56])
         self.assertEqual(metrics["timeout_ms"], 20)
         self.assertEqual(metrics["notify_timeout_after_us"], [19792, 19796])
+        self.assertEqual(metrics["stream_isr_wake_us"], [92, 92])
         self.assertEqual(metrics["timer_runs"], [100])
         self.assertEqual(metrics["timer_late_us_max"], 104)
         self.assertEqual(metrics["edge_wakes"], ["124/124"])
@@ -402,7 +405,7 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["isr_set_second_wake_us"], [152, 152])
         self.assertEqual(metrics["isr_timer_after_us"], [4600, 4600])
         self.assertEqual(metrics["isr_stopped_timer_runs"], 0)
-        self.assertEqual(len(checks), 31)
+        self.assertEqual(len(checks), 35)
         self.assertTrue(all(checks.values()), checks)
 
     def test_prims_broken_builds(self):
@@ -422,6 +425,11 @@ class TestHilParsers(unittest.TestCase):
             # `driver`, still holding it at priority 3, also broke notify's and events' checks.)
             ("handed over at the third and freed yes", "handed over at the third and freed no",
              ["recursive mutex: then handed over, and freed by its new owner"]),
+            # a stream buffer's reader woken at 1 byte, not at the trigger level
+            ("slept to the trigger level yes, took 2 bytes below it at its timeout yes",
+             "slept to the trigger level no, took 2 bytes below it at its timeout no",
+             ["stream buffer: a reader sleeps until the trigger level",
+              "stream buffer: below it, the timeout hands over what there is"]),
             # an auto-reload period a tick long
             ("timers 100 runs of 100, late max 104 us", "timers 91 runs of 100, late max 90096 us",
              ["timers: exactly 100 runs of the 10 ms timer", "timers: late <= 120 us"]),
@@ -479,14 +487,16 @@ class TestHilParsers(unittest.TestCase):
         # doesn't hold it, which the kernel panics on.
         _, checks = hil.check_prims(PRIMS_LOG.splitlines()[:1])
         failed = [k for k, v in checks.items() if not v]
-        self.assertEqual(len(failed), 28, failed)
+        self.assertEqual(len(failed), 32, failed)
         # The checks those three were meant for, one at a time.
         for yes, no in (("other bit kept yes", "other bit kept no"),
                         ("woke a then b yes", "woke a then b no"),
                         ("cleared on exit yes", "cleared on exit no"),
                         ("locked again by its owner yes", "locked again by its owner no"),
                         ("waiter lent priority 3 yes", "waiter lent priority 3 no"),
-                        ("two of three unlocks yes", "two of three unlocks no")):
+                        ("two of three unlocks yes", "two of three unlocks no"),
+                        ("8 in order yes", "8 in order no"),
+                        ("from an interrupt yes after 92 us", "from an interrupt no after 0 us")):
             _, checks = hil.check_prims(PRIMS_LOG.replace(yes, no).splitlines())
             self.assertEqual(sum(not v for v in checks.values()), 1, no)
 

@@ -1,4 +1,4 @@
-//! Task notifications, event groups, software timers and the recursive mutex on the board
+//! Task notifications, event groups, software timers, the recursive mutex and a stream buffer on the board
 //! (`--features prims`). The kernel's host tests cover what each one decides; this image checks the
 //! firmware around them: that a wake switches at once, that timeouts end on time, and
 //! that the timer daemon runs its callbacks when it should.
@@ -12,7 +12,7 @@
 //! |    |        |      | by the kernel's own work                               |
 //! | 5  | c      | 3    | waits on ISR_SEM, then for EV_S in ISR_GROUP (clears)  |
 //! | 6  | d      | 2    | waits for EV_S in ISR_GROUP (clears)                   |
-//! | 7  | e      | 3    | takes RECURSIVE when told to                           |
+//! | 7  | e      | 3    | takes RECURSIVE, or reads STREAM, when told to         |
 //!
 //! Each round, `driver`:
 //!
@@ -30,6 +30,10 @@
 //!   priority 3. Two unlocks must change nothing, and the third must hand the lock to `e`,
 //!   which runs at once. `e` locks it once more and unlocks twice, so it is free again
 //!   only if the handover gave `e` one lock, not `driver`'s three.
+//! - tells `e` to read STREAM (8 bytes, trigger level 4) and writes to it: 3 bytes must
+//!   leave `e` asleep and the 4th wake it; 2 more, below the level, must reach it when its
+//!   5 ms timeout comes; 20 must go through the 8 in order; and 4 sent by the compare C
+//!   interrupt must wake it.
 //! - runs TICK, a 10 ms auto-reload timer, for exactly 100 periods (waking on the tick
 //!   of the 100th, which the higher-priority daemon handles first) and stops it; times a
 //!   50 ms one-shot; and starts a 1 s one-shot, then a 15 ms one while the daemon sleeps
@@ -48,11 +52,11 @@
 //!   couldn't see a missing cut. `c`, `d` and the timer read Timer3 when they run, so
 //!   the latency is counted from the interrupt itself.
 //!
-//! and prints six lines, parsed by `tools/hil.py`; keep them in sync. The 800-odd
+//! and prints seven lines, parsed by `tools/hil.py`; keep them in sync. The 800-odd
 //! bytes also overfill the UART's 128-byte buffer, so `driver` waits for room through
 //! the transmit interrupt's `notify_from_isr` every round.
 
-use crate::sched::{self, event, EventGroup, RecursiveMutex, Semaphore};
+use crate::sched::{self, event, EventGroup, RecursiveMutex, Semaphore, StreamBuffer};
 use crate::tick::{self, Stamp};
 use crate::timers::{self, Timer};
 use crate::uart::Uart0;
@@ -93,6 +97,8 @@ const GRACE: u16 = 25;
 const N_DONE: u32 = 1 << 4;
 /// `driver` tells `e` to take RECURSIVE.
 const N_LOCK: u32 = 1 << 5;
+/// `driver` tells `e` to read STREAM.
+const N_STREAM: u32 = 1 << 6;
 /// The bit the compare C interrupt sets in ISR_GROUP.
 const EV_S: u32 = 1 << 0;
 /// The one-shot the interrupt starts, and the one it stops before it expires.
@@ -105,6 +111,11 @@ static SEMAPHORE: Semaphore = Semaphore::new(0);
 static RECURSIVE: RecursiveMutex = RecursiveMutex::new();
 /// How many times `e` has got RECURSIVE.
 static E_GOT: Shared<u8> = Shared::new(0);
+static STREAM: StreamBuffer<8> = StreamBuffer::new(4);
+/// The bytes `e` has read from STREAM this round, which count up from 0, and whether one
+/// came out of turn.
+static E_BYTES: Shared<u8> = Shared::new(0);
+static E_BAD: Shared<bool> = Shared::new(false);
 static GROUP: EventGroup = EventGroup::new();
 static mut SERIAL: Option<Uart0> = None;
 
@@ -258,15 +269,82 @@ extern "C" fn d() -> ! {
     }
 }
 
+/// The compare C interrupt's 4 bytes, the ones after `driver`'s 26. Out of line, so the
+/// handler's other actions don't pay for its registers.
+#[inline(never)]
+unsafe fn send_stream() {
+    // SAFETY: called from `on_fire`, with interrupts off.
+    unsafe { STREAM.send_from_isr(&[26, 27, 28, 29]) };
+}
+
 extern "C" fn e() -> ! {
     loop {
-        sched::notify_wait(N_LOCK);
-        RECURSIVE.lock(); // `driver` holds it: waits
-        E_GOT.set(E_GOT.get() + 1);
-        RECURSIVE.lock();
-        RECURSIVE.unlock();
-        RECURSIVE.unlock();
+        let bits = sched::notify_wait(N_LOCK | N_STREAM);
+        if bits & N_LOCK != 0 {
+            RECURSIVE.lock(); // `driver` holds it: waits
+            E_GOT.set(E_GOT.get() + 1);
+            RECURSIVE.lock();
+            RECURSIVE.unlock();
+            RECURSIVE.unlock();
+        }
+        if bits & N_STREAM != 0 {
+            stream_reader();
+        }
     }
+}
+
+/// Counts what `e` read, and notes a byte out of turn.
+fn check_bytes(bytes: &[u8]) {
+    for &byte in bytes {
+        if byte != E_BYTES.get() {
+            E_BAD.set(true);
+        }
+        E_BYTES.set(E_BYTES.get().wrapping_add(1));
+    }
+}
+
+/// `e`'s side of `stream`.
+#[inline(never)]
+fn stream_reader() {
+    let mut buf = [0; 8];
+    let n = STREAM.receive(&mut buf); // waits for the level
+    check_bytes(&buf[..n]);
+    let n = STREAM.receive_timeout(&mut buf, 5); // 2 bytes, below it: waits out the 5 ms
+    check_bytes(&buf[..n]);
+    while E_BYTES.get() < 26 {
+        let n = STREAM.receive(&mut buf);
+        check_bytes(&buf[..n]);
+    }
+    let n = STREAM.receive(&mut buf); // from the interrupt
+    ran_after_fire(E, n as u32);
+    check_bytes(&buf[..n]);
+    sched::notify(DRIVER, N_DONE);
+}
+
+/// `driver`'s stream buffer part: (`e` slept until the trigger level, took 2 bytes below
+/// it at its timeout, got 20 bytes through the 8 in order, woke for the interrupt's 4),
+/// and how long after the interrupt it ran, in µs.
+#[inline(never)]
+fn stream() -> (bool, bool, bool, bool, u32) {
+    let data: [u8; 26] = core::array::from_fn(|i| i as u8);
+    let read = |n: u8| E_BYTES.get() == n && !E_BAD.get();
+    E_BYTES.set(0);
+    E_BAD.set(false);
+    sched::notify(E, N_STREAM); // `e` outranks us: it is asleep in `receive` by now
+    STREAM.send(&data[..3]);
+    let asleep = read(0);
+    STREAM.send(&data[3..4]); // the 4th: `e` runs before this returns
+    let level = asleep && read(4);
+    STREAM.send(&data[4..6]);
+    let below = read(4);
+    sched::sleep_until(tick::now().wrapping_add(10));
+    let partial = below && read(6);
+    STREAM.send(&data[6..]); // waits each time the 8 are full
+    let long = read(26);
+    let (done, _) = fire(3 * MS + MS / 2, SEND);
+    let ran = RAN.get()[0];
+    let woke = done && ran.0 == E as u8 && ran.2 == 4 && read(30);
+    (level, partial, long, woke, ran.1 as u32 * US)
 }
 
 /// `driver`'s recursive mutex part: (the owner got it again at once, `e` waited and lent
@@ -484,6 +562,7 @@ const GIVE: u8 = 0;
 const SET: u8 = 1;
 const START: u8 = 2;
 const STOP: u8 = 3;
+const SEND: u8 = 4;
 static mut ACTION: u8 = GIVE;
 
 extern "avr-interrupt" fn on_fire() {
@@ -494,6 +573,7 @@ extern "avr-interrupt" fn on_fire() {
             GIVE => ISR_SEM.give_from_isr(),
             SET => ISR_GROUP.set_from_isr(EV_S),
             START => LATER.start_from_isr(AFTER_MS, 0),
+            SEND => send_stream(),
             _ => STOPPED.stop_from_isr(),
         }
     }
@@ -600,6 +680,7 @@ extern "C" fn driver() -> ! {
         let (at_once, kept, notify_us, semaphore_us, n_timeout) = notifications();
         let (both, got, cleared, e_timeout) = events();
         let (again, lent, still, handed) = recursive();
+        let (level, partial, long, woke, stream_us) = stream();
         let (runs, late, stopped, once, once_us, near, near_us) = software_timers();
         let (tried, woken, off, worst, caught) = edge_wakes();
         let isr = from_isr();
@@ -619,6 +700,12 @@ extern "C" fn driver() -> ! {
             serial,
             "prims: recursive mutex locked again by its owner {}, waiter lent priority 3 {}, still so after two of three unlocks {}, handed over at the third and freed {}",
             yes(again), yes(lent), yes(still), yes(handed)
+        )
+        .unwrap_infallible();
+        ufmt::uwriteln!(
+            serial,
+            "prims: stream buffer slept to the trigger level {}, took 2 bytes below it at its timeout {}, passed 20 bytes through 8 in order {}, woke for 4 from an interrupt {} after {} us",
+            yes(level), yes(partial), yes(long), yes(woke), stream_us
         )
         .unwrap_infallible();
         ufmt::uwriteln!(

@@ -27,6 +27,7 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 | Mutex with priority inheritance, also down a chain of owners | `xSemaphoreCreateMutex()` | `Mutex` |
 | [Recursive mutex](#locking-it-again-a-recursive-mutex): its owner may lock it again | `xSemaphoreCreateRecursiveMutex()`, `xSemaphoreTakeRecursive()`, `xSemaphoreGiveRecursive()` | `RecursiveMutex` |
 | Message queue of `Copy` items | `xQueueCreate()` | `Queue<T, C>` |
+| [Stream buffer](#stream-buffers): bytes in pieces of any size, the reader woken at a trigger level | `xStreamBufferCreate()`, `xStreamBufferSend()`, `xStreamBufferReceive()`, `xStreamBufferSendFromISR()` | `StreamBuffer<C>` |
 | Task notifications, 32 bits per task | `xTaskNotify()`, `xTaskNotifyWait()` | `notify()`, `notify_wait()` |
 | Event groups: wait for any or all of a set of bits | `xEventGroupWaitBits()` | `EventGroup` |
 | Software timers, one-shot or periodic, run by a daemon task | `xTimerCreate()`, the timer service task | `timers::Timer` |
@@ -63,14 +64,14 @@ size is the current build's. The board is a clone whose ceramic resonator runs t
 
 ## How it's tested
 
-- **Unit tests** (80) of the scheduler's logic, which lives in its own crate without any hardware
+- **Unit tests** (87) of the scheduler's logic, which lives in its own crate without any hardware
   code and runs on the PC: [the kernel crate](#the-kernel-crate).
 - **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
   crate the way the firmware does, and after every step its whole state is compared with a small
   reference model. CI runs 400 seeds; 100 000 more found no bug. Of 85 bugs planted in the kernel crate
-  on purpose, the unit tests catch all 85 and the model tests 81 ([details](#model-based-random-tests)).
+  on purpose, the unit tests catch all 96 and the model tests 92 ([details](#model-based-random-tests)).
 - **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds six firmware
-  images, flashes each one and makes 81 checks of what it prints. Each number has a gate a little
+  images, flashes each one and makes 85 checks of what it prints. Each number has a gate a little
   above what the board measures now, so a change that makes it a few percent slower fails the run.
 - **Logic analyser**: `tools/la.py` turns a sigrok capture into tick jitter, interrupt latency, a task
   timeline and switch times ([measuring](#measuring-m6-and-testing-m7)).
@@ -311,7 +312,7 @@ Each milestone ends with a number you measured, not just "it works".
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
   | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 148 µs, 26, 68 µs |
-  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 4 for the [recursive mutex](#locking-it-again-a-recursive-mutex), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 76 µs, 112 µs |
+  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 4 for the [recursive mutex](#locking-it-again-a-recursive-mutex), 4 for the [stream buffer](#stream-buffers), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 76 µs, 112 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -1641,23 +1642,24 @@ random and checks the kernel against a small reference model after every step.
 
 **The harness** drives `Sched` the way `src/sched.rs` does. Idle and five tasks (priorities 1 to 4,
 drawn for each run, so equal priorities are common) share two semaphores, three mutexes (each
-recursive in half the runs), a two-item queue and an event group. Each step is one of three things:
+recursive in half the runs), a two-item queue, a 6-byte stream buffer and an event group. Each step
+is one of three things:
 
 - **The running task makes a call.** It can sleep, take, give, lock, unlock, send, receive, notify,
-  wait for notification bits, set, wait for or clear event bits, or yield. Half the blocking calls
+  wait for notification bits, set, wait for or clear event bits, write to or read from the stream
+  buffer, or yield. Half the blocking calls
   have a deadline: 0 to 5 ticks ahead, or up to 15 for a mutex. Tasks hold mutexes for a while
   (each call unlocks one with a chance of 15 %), so waits for mutexes pile up into chains. It may
   lock a recursive one it holds again. A task that blocked makes its call again when it next runs,
   as the firmware's wrappers loop.
 - **A tick.** `wake_due` runs when `next_wake` has come, and the 5-tick time slice applies.
-- **An interrupt.** A give, send, notify or set from an interrupt.
+- **An interrupt.** A give, send, notify, set or stream send from an interrupt.
 
 Whenever a call says to switch, or the task blocked, the harness picks the next task.
 
 **The model** keeps the same facts in the plainest form: each task's state and what it waits for,
-semaphore counts, mutex owners and lock depths, the queue as a `VecDeque`, and the event and
-notification bits. The
-kernel caches some facts: waiter counts, the sorted sleeper list and inherited priorities. The model
+semaphore counts, mutex owners and lock depths, the queue and the stream buffer as `VecDeque`s, and
+the event and notification bits. The kernel caches some facts: waiter counts, the sorted sleeper list and inherited priorities. The model
 recomputes these every time.
 
 Take inherited priorities. The model starts from each task's own priority, raises it to that of
@@ -1674,6 +1676,7 @@ unlock. The model shares none of that code or its shortcuts.
   - each task's state, wait channel, deadline and wait mask;
   - each count, owner, lock depth and waiter count;
   - the queue's items, in order, each received once;
+  - the stream buffer's bytes, each read once and in order;
   - the event and notification bits;
   - every value a call returns.
 - **Inherited priorities come back exactly.** Each task's priority equals the model's, no higher and
@@ -1703,13 +1706,14 @@ unlock. The model shares none of that code or its shortcuts.
 The test also counts how often it reaches the interesting cases, and fails if any count falls below
 a floor. That way a change to the harness can't quietly stop testing them. The 400 runs reach:
 
-- 10 834 blocked calls, at least 909 of each kind;
-- 3 764 waits ended by their deadline, 1 302 of them waits for a mutex;
-- 1 125 handovers;
-- a lent priority on 48 484 steps, and one lent down a chain on 26 110;
-- 7 462 switch flags;
-- 2 584 items dropped by a send from an interrupt into a full queue;
-- 3 825 locks of a recursive mutex by the task already holding it.
+- 10 707 blocked calls, at least 649 of each kind;
+- 3 742 waits ended by their deadline, 973 of them waits for a mutex;
+- 715 handovers;
+- a lent priority on 43 778 steps, and one lent down a chain on 18 515;
+- 6 843 switch flags;
+- 2 115 items dropped by a send from an interrupt into a full queue;
+- 2 107 locks of a recursive mutex by the task already holding it;
+- 4 813 stream sends that found room for only part of their bytes.
 
 **What it found in the kernel.** Nothing. Further runs all matched the model at every step:
 
@@ -1717,14 +1721,14 @@ a floor. That way a change to the harness can't quietly stop testing them. The 4
 - 2 000 seeds of 20 000 steps.
 
 Both were run with the first version of the harness (see below), again with the finished one, and
-once more after it learned recursive mutexes: 240 million steps in all.
+once more after it learned recursive mutexes and stream buffers: 320 million steps in all.
 
 **Does it notice a broken kernel?** Earlier milestones left 52 deliberate mutations: small,
 plausible bugs in notifications, event groups, timers and the calls from an interrupt. For this test
 26 more break the core: `pick`'s turn-taking, the sleeper list's order across the wrap, `wake_due`
 and `time_out_due`, lending and giving back priorities down a chain, the handover on unlock, the
-queue's wrap, and which tasks a send or receive wakes. The watchdog and the recursive
-mutex added theirs later. Each was applied on its own, and the unit
+queue's wrap, and which tasks a send or receive wakes. The watchdog, the recursive mutex and
+the stream buffer added theirs later. Each was applied on its own, and the unit
 tests and the model test (400 seeds) run against it:
 
 | Mutations of | Count | Unit tests | Model test |
@@ -1736,6 +1740,7 @@ tests and the model test (400 seeds) run against it:
 | the core (new) | 26 | 26 (24 before this test) | 26 |
 | the task watchdog (2026-12-13) | 2 | 2 | 2 (its own model test) |
 | the recursive mutex (2026-12-13) | 5 | 5 | 3 |
+| the stream buffer (2026-12-13) | 11 | 11 | 11 |
 
 The model test misses four, which the unit tests cover. Two only change what an interrupt does
 before the scheduler starts (the boot context's priority), which the harness never reaches. The other
@@ -1829,6 +1834,42 @@ report adds 80 B of RAM, for its strings (string constants live in RAM on the AV
 21 366 B: with the second print in `main`, the compiler inlined the banner's formatting there
 instead of keeping it as a 1 116 B function, which saved more than the note's code adds. The
 benchmarks leave the module out.
+
+## Stream buffers
+
+A queue moves one item of a fixed size per call and wakes its reader for each. Bytes often come a
+few at a time, from a UART or a sensor, and the reader would rather wake once for a useful block.
+A `StreamBuffer<C>` is a ring of up to `C` bytes (255 at most), written and read in slices of any
+length, with a **trigger level**: a reader that finds it empty sleeps until that many bytes are in.
+
+- `receive(buf)` takes what is there and returns at once, even below the level. Only an empty
+  buffer makes the reader wait, and then it waits for the level.
+- `receive_timeout(buf, ms)` gives up after `ms` and takes what has arrived, which may be nothing.
+  This is how the last few bytes of a message get out.
+- `send(data)` puts in all of it, waiting for room as often as it takes, so data longer than the
+  buffer goes through in pieces. `send_timeout` returns how many bytes went in.
+- `send_from_isr(data)` can't wait: what doesn't fit is dropped, and it returns how much went in.
+- One writer and one reader. With two writers, their pieces could interleave.
+
+The reader's rules are FreeRTOS's. `xStreamBufferSend()` returns how many bytes it wrote, which
+can be fewer than asked; `send` here keeps going until all of them are in.
+
+**How it works.** `kernel::StreamBuffer` holds the bytes, the two ends, the length and two waiter
+counts, which double as the wait channels, as `Queue`'s do. A send wakes the reader only once the
+length has reached the level, and a receive that takes anything wakes the writer. The firmware's
+`send` is a loop: put in what fits, block if some is left, try again with the rest.
+
+**Tests.** Seven unit tests. The [model test](#model-based-random-tests) writes to and reads from a
+6-byte buffer with a level drawn for each run, with sends of up to 8 bytes and sends from
+interrupts. The bytes count up, so a lost, repeated or reordered one shows. Both catch all 11 bugs
+[planted](#model-based-random-tests) in it. The first run missed three: a level off by one and a
+send with a deadline that woke nobody got past the unit tests, and a receive that waited past its
+deadline got past the model. One changed unit test and one new check in the model closed them.
+
+**On the board.** In `prims`, task `e` reads an 8-byte buffer with a level of 4. Three bytes leave
+it asleep and the fourth wakes it. Two more reach it when its 5 ms timeout comes. Twenty go through
+the eight in order. Four sent by Timer3's compare C interrupt wake it, and it has them 92 µs after
+the compare match. An image that wakes the reader at 1 byte fails the first two of these checks.
 
 ## Measuring (M6) and testing (M7)
 

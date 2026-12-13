@@ -1010,6 +1010,115 @@ impl<T: Copy, const C: usize> Queue<T, C> {
     }
 }
 
+/// A first-in, first-out buffer of up to `C` bytes, written and read in pieces of any size:
+/// FreeRTOS's `xStreamBufferCreate`, `xStreamBufferSend`, `xStreamBufferReceive` and
+/// `xStreamBufferSendFromISR`. A reader that finds it empty sleeps until `trigger` bytes are
+/// in; one that finds any takes them at once. One writer and one reader: with more, their
+/// pieces interleave.
+#[cfg_attr(not(feature = "prims"), allow(dead_code))]
+pub struct StreamBuffer<const C: usize>(kernel::StreamBuffer<C>);
+
+#[cfg_attr(not(feature = "prims"), allow(dead_code))]
+impl<const C: usize> StreamBuffer<C> {
+    pub const fn new(trigger: usize) -> Self {
+        StreamBuffer(kernel::StreamBuffer::new(trigger))
+    }
+
+    /// Sends all of `data`, waiting for room as often as it takes.
+    pub fn send(&self, mut data: &[u8]) {
+        interrupt::free(|_| unsafe {
+            loop {
+                // SAFETY: only tasks send, so current is a task id; interrupts are off.
+                let (n, switch) = k().stream_send(&self.0, data);
+                data = &data[n..];
+                if switch {
+                    yield_now(); // if full: resumes here once a receive has made room
+                }
+                if data.is_empty() {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// `send`, giving up after `ms` milliseconds: returns how many bytes went in.
+    pub fn send_timeout(&self, data: &[u8], ms: u32) -> usize {
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            let mut sent = 0;
+            loop {
+                // SAFETY: as in `send`.
+                let (n, outcome) = k().stream_send_until(&self.0, &data[sent..], deadline, tick::now());
+                sent += n;
+                match outcome {
+                    Timed::Done(switch) => {
+                        if switch {
+                            yield_now();
+                        }
+                        return sent;
+                    }
+                    Timed::TimedOut => return sent,
+                    Timed::Waiting => yield_now(),
+                }
+            }
+        })
+    }
+
+    /// Reads into `buf` and returns how many bytes: at once if any are in, otherwise after
+    /// waiting for the trigger level.
+    pub fn receive(&self, buf: &mut [u8]) -> usize {
+        interrupt::free(|_| unsafe {
+            loop {
+                // SAFETY: as in `send`.
+                if let Some((n, switch)) = k().stream_receive(&self.0, buf) {
+                    if switch {
+                        yield_now();
+                    }
+                    return n;
+                }
+                yield_now(); // empty; resumes here once a send has reached the level
+            }
+        })
+    }
+
+    /// `receive`, giving up after `ms` milliseconds with whatever is in, which may be
+    /// nothing.
+    pub fn receive_timeout(&self, buf: &mut [u8], ms: u32) -> usize {
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            loop {
+                // SAFETY: as in `send`.
+                match k().stream_receive_until(&self.0, buf, deadline, tick::now()) {
+                    Timed::Done((n, switch)) => {
+                        if switch {
+                            yield_now();
+                        }
+                        return n;
+                    }
+                    Timed::TimedOut => return 0,
+                    Timed::Waiting => yield_now(),
+                }
+            }
+        })
+    }
+
+    /// For interrupt handlers (interrupts are off): puts in what fits without waiting and
+    /// returns how much; the rest is dropped.
+    ///
+    /// # Safety
+    /// Interrupts must be off, as in a handler.
+    #[inline(always)]
+    pub unsafe fn send_from_isr(&self, data: &[u8]) -> usize {
+        unsafe {
+            let (n, wake) = k().stream_send_from_isr(&self.0, data);
+            if wake {
+                wake_from_isr(self.0.not_empty()); // a call: see `wake_from_isr`
+            }
+            n
+        }
+    }
+}
+
 /// Task notifications: 32 bits per task that other tasks and interrupt handlers set and
 /// only the task itself waits for (FreeRTOS's task notifications, used `eSetBits`-style).
 /// A notify names its task, so there is no object to keep and no scan over the tasks to
