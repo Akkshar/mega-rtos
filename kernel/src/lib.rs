@@ -23,6 +23,8 @@ use core::ptr::null;
 
 pub mod timers;
 pub use timers::{Due, Timers};
+pub mod watch;
+pub use watch::Watch;
 
 /// Ends the sleeper list; an unowned mutex's owner.
 pub const NONE: usize = usize::MAX;

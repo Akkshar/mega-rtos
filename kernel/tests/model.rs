@@ -29,7 +29,8 @@
 //! seed, and `MODEL_SEED_BASE` / `MODEL_SEEDS` / `MODEL_STEPS` choose other runs to explore.
 
 use kernel::{
-    event, passed, Due, EventGroup, Mutex, Queue, Sched, Semaphore, State, Timed, Timers, IDLE, NONE,
+    event, passed, Due, EventGroup, Mutex, Queue, Sched, Semaphore, State, Timed, Timers, Watch, IDLE,
+    NONE,
 };
 use std::collections::VecDeque;
 use std::ptr::null;
@@ -1053,6 +1054,66 @@ fn random_timer_runs_match_a_sorted_reference() {
                 if !matches!(got, Due::Run(_)) {
                     break;
                 }
+            }
+        }
+    }
+}
+
+// --- task watchdog ---------------------------------------------------------------------------
+
+/// The watchdog table against a plain list of (period, deadline): after random watches,
+/// check-ins, unwatches and steps of time, `overdue` names the task that is latest (the lowest
+/// id among equals), or none.
+#[test]
+fn random_watchdog_runs_match_a_plain_reference() {
+    for seed in seeds() {
+        let mut rng = Rng::new(seed ^ 0x3A7C_D06F);
+        let mut w = Watch::<4>::new();
+        let mut r: [Option<(u32, u32)>; 4] = [None; 4];
+        let mut now = [0, u32::MAX - 30, i32::MAX as u32 - 30][rng.below(3) as usize];
+        let log = std::cell::RefCell::new(VecDeque::new());
+        let _report = Report(seed, &log);
+        for _ in 0..steps() {
+            let t = rng.below(4) as usize;
+            let what = match rng.below(5) {
+                0 => {
+                    let period = 1 + rng.below(20) as u32;
+                    w.watch(t, period, now);
+                    r[t] = Some((period, now.wrapping_add(period)));
+                    format!("watch {t} period {period}")
+                }
+                1 | 2 => {
+                    w.check_in(t, now);
+                    if let Some((period, _)) = r[t] {
+                        r[t] = Some((period, now.wrapping_add(period)));
+                    }
+                    format!("check_in {t}")
+                }
+                3 => {
+                    w.unwatch(t);
+                    r[t] = None;
+                    format!("unwatch {t}")
+                }
+                _ => {
+                    now = now.wrapping_add(rng.below(15) as u32);
+                    "tick".to_string()
+                }
+            };
+            log.borrow_mut().push_back(format!("now {now}: {what}"));
+            if log.borrow().len() > 40 {
+                log.borrow_mut().pop_front();
+            }
+            let want = (0..4)
+                .filter_map(|i| {
+                    let (_, d) = r[i]?;
+                    let late = now.wrapping_sub(d) as i32;
+                    (late > 0).then_some((std::cmp::Reverse(late), i, d))
+                })
+                .min()
+                .map(|(_, i, d)| (i, d));
+            assert_eq!(w.overdue(now), want, "overdue at {now}");
+            for i in 0..4 {
+                assert_eq!(w.watched(i), r[i].is_some(), "watched({i})");
             }
         }
     }
