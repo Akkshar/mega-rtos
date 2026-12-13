@@ -41,10 +41,10 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 
 ## Measured
 
-From hil [run 49128480329](https://github.com/Akkshar/mega-rtos/actions/runs/49128480329) on
-commit f3783a7; the rows marked † come from the logic analyser (2026-12-13): the demo's on the same
-firmware, the others on `bench-preempt`, which f3783a7 (the timer table) didn't change. The image
-size is the current build's. The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
+From hil [run 49141478768](https://github.com/Akkshar/mega-rtos/actions/runs/49141478768) on
+commit d9a26d8; the rows marked † come from the logic analyser (2026-12-13) on the build at
+f3783a7, and haven't been re-measured since. The image size is the current build's.
+The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 | What | Result |
 |---|---|
