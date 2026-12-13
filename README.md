@@ -76,29 +76,25 @@ board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    tasks["Tasks: demo, bench,<br/>inversion, prims, overflow"]
-    isr["Interrupt handlers<br/>(UART receive, Timer3)"]
-    subgraph fw["firmware crate: src/"]
-        api["sched.rs: the API<br/>Semaphore, Mutex, Queue,<br/>EventGroup, notify,<br/>sleep_until, yield_now"]
-        daemon["timers.rs<br/>timer daemon task"]
-        mech["sched.rs: the mechanism<br/>context switch in asm,<br/>stack guards, idle task"]
-        tick["tick.rs<br/>1 kHz tick, tickless idle"]
-        uart["uart.rs<br/>interrupt-driven UART"]
-    end
-    kernel["kernel crate: kernel/<br/>no hardware access<br/>which task runs next,<br/>sleepers, priority lending"]
-    hw["ATmega2560<br/>Timer1, Timer3,<br/>USART0, INT6"]
-    tasks --> api
-    tasks --> daemon
-    daemon --> api
-    isr -->|"from-ISR calls"| api
-    api -->|"what runs next?"| kernel
-    api --> mech
-    mech --> tick
-    mech -->|"switch, or INT6<br/>after an ISR"| hw
-    tick --> hw
-    uart --> hw
+```text
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Tasks: demo, bench, inversion, prims, overflow (one image per feature)   │
+├────────────────────────────────────┬─────────────────────────────────────┤
+│ timers.rs: the timer daemon task   │ Interrupt handlers: UART, Timer3    │
+├────────────────────────────────────┴─────────────────────────────────────┤
+│ sched.rs, the API: Semaphore, Mutex, Queue, EventGroup, notify,          │
+│ sleep_until, yield_now; their timeout and from-ISR versions              │
+├────────────────────────────────────┬─────────────────────────────────────┤
+│ kernel crate (kernel/): decisions  │ sched.rs, tick.rs, uart.rs:         │
+│ which task runs next, sleepers,    │ the mechanism                       │
+│ wait channels, counts, priority    │ critical sections, context switch   │
+│ lending, the timer table           │ in asm, stack guards, Timer1 and    │
+│                                    │ INT6 vectors, idle task, tickless   │
+│ no hardware access: its tests run  │ tick, interrupt-driven UART         │
+│ on the PC                          │                                     │
+├────────────────────────────────────┴─────────────────────────────────────┤
+│ ATmega2560: Timer1 (tick), Timer3 (cycle counter), USART0, INT6 on PE6   │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
 A task's call enters `sched.rs`, which turns interrupts off, asks the kernel crate what changes and
