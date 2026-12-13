@@ -78,25 +78,25 @@ board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 ```mermaid
 flowchart TB
-    tasks["Tasks: one demo or test per Cargo feature<br/>demo.rs, bench.rs, inversion.rs, prims.rs, overflow.rs"]
-    isr["Interrupt handlers<br/>UART receive, Timer3 in the prims test"]
+    tasks["Tasks: demo, bench,<br/>inversion, prims, overflow"]
+    isr["Interrupt handlers<br/>(UART receive, Timer3)"]
     subgraph fw["firmware crate: src/"]
-        api["sched.rs: the API<br/>spawn, yield_now, sleep_until, Semaphore, Mutex,<br/>Queue, EventGroup, notify, the timeout and from-interrupt calls"]
-        daemon["timers.rs: the timer daemon task"]
-        mech["sched.rs: the mechanism<br/>critical sections, stacks and their guards, the register frame in naked asm,<br/>the Timer1 and INT6 vectors, the idle task"]
-        tick["tick.rs: 1 kHz tick, stretched while idle"]
-        uart["uart.rs: interrupt-driven UART"]
+        api["sched.rs: the API<br/>Semaphore, Mutex, Queue,<br/>EventGroup, notify,<br/>sleep_until, yield_now"]
+        daemon["timers.rs<br/>timer daemon task"]
+        mech["sched.rs: the mechanism<br/>context switch in asm,<br/>stack guards, idle task"]
+        tick["tick.rs<br/>1 kHz tick, tickless idle"]
+        uart["uart.rs<br/>interrupt-driven UART"]
     end
-    kernel["kernel crate: kernel/<br/>no hardware, tested on the PC<br/>Sched: pick, sleeper list, wait channels, counts,<br/>priority lending, queues, event bits; Timers"]
-    hw["ATmega2560: Timer1, Timer3, USART0, INT6 on PE6 as a software interrupt"]
+    kernel["kernel crate: kernel/<br/>no hardware access<br/>which task runs next,<br/>sleepers, priority lending"]
+    hw["ATmega2560<br/>Timer1, Timer3,<br/>USART0, INT6"]
     tasks --> api
     tasks --> daemon
     daemon --> api
-    isr -->|"from-interrupt calls"| api
-    api -->|"what runs next"| kernel
+    isr -->|"from-ISR calls"| api
+    api -->|"what runs next?"| kernel
     api --> mech
     mech --> tick
-    mech -->|"switch now, or through INT6 after an interrupt"| hw
+    mech -->|"switch, or INT6<br/>after an ISR"| hw
     tick --> hw
     uart --> hw
 ```
