@@ -64,6 +64,17 @@ overflow test: 91 levels deep, stack 317 B
 stack overflow: task 1 wrote into the last 4 bytes of its 320 B stack; halted
 """
 
+WATCHDOG_LOG = """\
+mega-rtos watchdog: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+watchdog test: worker checked in 4 times, t=201 ms
+watchdog test: worker checked in 8 times, t=401 ms
+watchdog test: worker paused 400 ms unwatched, t=801 ms
+watchdog test: worker stops checking in at t=851 ms
+mega-rtos watchdog: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+watchdog reset: task 1 missed its check-in (deadline tick 1051, noticed at 1101)
+watchdog test: worker checked in 4 times, t=201 ms
+"""
+
 INVERSION_LOG = """\
 mega-rtos inversion: 4 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 inversion: semaphore wait 22676-22676 us (low at prio 1), mutex wait 2184-2184 us (low at prio 3), 3 rounds each; \
@@ -316,6 +327,27 @@ class TestHilParsers(unittest.TestCase):
         banner = "mega-rtos bench-preempt: 3 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)"
         _, checks = hil.check_preempt([banner, banner])
         self.assertFalse(checks["booted once (no restarts)"])
+
+    def test_watchdog(self):
+        metrics, checks = hil.check_watchdog(WATCHDOG_LOG.splitlines())
+        self.assertEqual((metrics["deadline_after_stop_ms"], metrics["noticed_after_deadline_ms"]), (200, 50))
+        self.assertTrue(all(checks.values()), checks)
+        lines = WATCHDOG_LOG.splitlines()
+        # No restart: the note never comes.
+        _, checks = hil.check_watchdog(lines[:5])
+        self.assertFalse(checks["restarted exactly once, after it stopped"])
+        self.assertFalse(checks["the next boot printed the note, for task 1 (worker)"])
+        # Restarted during the unwatched pause, before the worker stopped.
+        _, checks = hil.check_watchdog(lines[:3] + lines[5:6] + lines[3:5] + lines[5:])
+        self.assertFalse(checks["the 400 ms unwatched pause didn't restart the board"])
+        # Noticed late, or for the wrong task.
+        late = WATCHDOG_LOG.replace("noticed at 1101", "noticed at 1152")
+        self.assertFalse(hil.check_watchdog(late.splitlines())[1]["noticed within 100 ms of the deadline"])
+        other = WATCHDOG_LOG.replace("reset: task 1", "reset: task 2")
+        self.assertFalse(hil.check_watchdog(other.splitlines())[1]["the next boot printed the note, for task 1 (worker)"])
+        # A third boot: it kept restarting.
+        _, checks = hil.check_watchdog(lines + lines[5:6])
+        self.assertFalse(checks["restarted exactly once, after it stopped"])
 
     def test_overflow(self):
         metrics, checks = hil.check_overflow(OVERFLOW_LOG.splitlines())

@@ -37,6 +37,8 @@ jobs:
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-overflow.elf
           cargo build --release --features prims
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
+          cargo build --release --features watchdog
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-watchdog.elf
           cargo build --release
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
 
@@ -63,6 +65,12 @@ jobs:
           uv run --no-project --with pyserial python tools/hil.py
           --elf target/fw/mega-rtos-prims.elf --mode prims
           --log target/hil/prims.log > target/hil/prims.json
+
+      - name: Task watchdog restarts the board once a watched task stops checking in
+        run: >
+          uv run --no-project --with pyserial python tools/hil.py
+          --elf target/fw/mega-rtos-watchdog.elf --mode watchdog
+          --log target/hil/watchdog.log > target/hil/watchdog.json
 
       # The demo runs last, so it's what stays on the board afterwards.
       - name: Demo checks on the board

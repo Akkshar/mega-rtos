@@ -33,14 +33,15 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 | Calls from interrupts; the switch they cause waits for a software interrupt | `xSemaphoreGiveFromISR()` and friends, `portYIELD_FROM_ISR()` (PendSV on a Cortex-M) | `give_from_isr()`, `send_from_isr()`, `set_from_isr()`, `notify_from_isr()`, `Timer::start_from_isr()`; INT6 |
 | Tickless idle | `configUSE_TICKLESS_IDLE` | the idle task stretches Timer1's period |
 | Stack overflow check on every switch | `configCHECK_FOR_STACK_OVERFLOW` | a 4-byte guard at the bottom of each 320-byte stack |
+| Task watchdog: a watched task that misses its check-in restarts the board, and the next boot says which | none built in; ESP-IDF's task watchdog (`esp_task_wdt_add()`, `esp_task_wdt_reset()`) | `watchdog::watch()`, `check_in()`, `unwatch()` |
 | Run-time stats and stack high-water marks | `vTaskGetRunTimeStats()`, `uxTaskGetStackHighWaterMark()` | the serial shell's `t` (`top`) |
 
 ## Measured
 
 From hil [run 49128480329](https://github.com/Akkshar/mega-rtos/actions/runs/49128480329) on
 commit f3783a7; the rows marked † come from the logic analyser (2026-12-13): the demo's on the same
-firmware, the others on `bench-preempt`, which f3783a7 (the timer table) didn't change. The
-board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
+firmware, the others on `bench-preempt`, which f3783a7 (the timer table) didn't change. The image
+size is the current build's. The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 | What | Result |
 |---|---|
@@ -57,18 +58,18 @@ board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 | Priority inversion: a high-priority task waits for a lock a low one holds, while a medium one runs | 22 676 µs with a semaphore, **2 184 µs** with the mutex |
 | Software timer: callback after the tick it expires on | 96 µs at most |
 | Demo with six tasks: CPU busy, tick interrupts | 1.22 %; 18 per second instead of 1 000 (tickless) |
-| Demo image | 21 544 B flash (8.2 %), 3 068 B RAM (37.5 %) |
+| Demo image | 21 366 B flash (8.2 %), 3 148 B RAM (38.4 %) |
 
 ## How it's tested
 
-- **Unit tests** (69) of the scheduler's logic, which lives in its own crate without any hardware
+- **Unit tests** (75) of the scheduler's logic, which lives in its own crate without any hardware
   code and runs on the PC: [the kernel crate](#the-kernel-crate).
 - **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
   crate the way the firmware does, and after every step its whole state is compared with a small
-  reference model. CI runs 400 seeds; 100 000 more found no bug. Of 78 bugs planted in the kernel crate
-  on purpose, the unit tests catch all 78 and the model test 76 ([details](#model-based-random-tests)).
-- **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds five firmware
-  images, flashes each one and makes 68 checks of what it prints. Each number has a gate a little
+  reference model. CI runs 400 seeds; 100 000 more found no bug. Of 80 bugs planted in the kernel crate
+  on purpose, the unit tests catch all 80 and the model tests 78 ([details](#model-based-random-tests)).
+- **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds six firmware
+  images, flashes each one and makes 77 checks of what it prints. Each number has a gate a little
   above what the board measures now, so a change that makes it a few percent slower fails the run.
 - **Logic analyser**: `tools/la.py` turns a sigrok capture into tick jitter, interrupt latency, a task
   timeline and switch times ([measuring](#measuring-m6-and-testing-m7)).
@@ -1690,6 +1691,7 @@ tests and the model test (400 seeds) run against it:
 | software timers | 11 | 11 | 11 (its timer test) |
 | calls from an interrupt | 12 | 12 | 11 |
 | the core (new) | 26 | 26 (24 before this test) | 26 |
+| the task watchdog (2026-12-13) | 2 | 2 | 2 (its own model test) |
 
 The two the model test misses only change what an interrupt does before the scheduler starts (the
 boot context's priority), which the harness never reaches; unit tests cover both.
@@ -1711,6 +1713,77 @@ The first run of the mutations showed three gaps, all now closed:
 - **A give from an interrupt that always reports waiters.** The harness ignored the value, so this
   cost nothing but a wasted scan. It now checks what `give_from_isr` and `send_from_isr` return.
 
+## A task watchdog
+
+A task can stop without crashing: two tasks each waiting for the other's mutex, a wait for a byte
+that never comes, a loop that never ends. The other tasks carry on, the tick keeps running, and
+nothing notices. The ATmega2560 has a hardware watchdog, a timer on its own 128 kHz oscillator that
+resets the chip unless the program executes `wdr` in time, but on its own it only catches a CPU that
+has stopped altogether: while the tick runs, whatever feeds the watchdog keeps feeding it.
+
+So the firmware feeds it only while every watched task is on time. A task calls
+`watchdog::watch(period_ms)` and from then on must call `check_in()` at least once per period, and
+`unwatch()` before it waits longer than that on purpose. FreeRTOS has nothing like this built in;
+ESP-IDF's task watchdog is the nearest match. The bookkeeping is plain data in the kernel crate,
+`Watch<N>`: a period, a deadline and an on flag per task, and `overdue(now)`, which names the task
+whose deadline passed longest ago. Six unit tests and a model test (a plain list of periods and
+deadlines, compared after every random watch, check-in, unwatch and tick) cover it. Of two bugs
+planted in it, a task counted late on its deadline tick itself and a tie going to the higher task
+id, each fails both.
+
+Every 100 ticks the tick handler asks `overdue`. If nobody is late it executes `wdr`; if a task is,
+it writes a note, shortens the hardware watchdog's timeout to 16 ms and waits for it with
+interrupts off. The first `watch` sets the hardware watchdog to 0.5 s. An image that never calls
+`watch` never turns it on, and the compiler drops all of it there: the demo has no watchdog symbols.
+
+**A note that survives the restart.** The usual way for the next boot to learn why it restarted is
+the WDRF flag in MCUSR, but on this board it always reads 0. A read-only dump of the bootloader
+showed Arduino's stk500v2 bootloader, which clears MCUSR before it starts the application (its fix
+for a watchdog reset that would otherwise loop in the bootloader). So the watchdog leaves a note in
+RAM, which a reset doesn't clear: a magic number, the task, its deadline, the tick it was noticed on
+and a check word. The startup code only fills `.data` and clears `.bss`, and the note sits at
+`__heap_start`, the first byte past both (nothing here uses a heap). A static in a `.noinit` section
+was the first try, but rustc marked that section as loadable, so the ELF that avrdude flashes would
+have carried bytes for an address in RAM. At boot, `main` prints the note if the magic number and
+check word match, and clears it:
+
+```
+watchdog reset: task 1 missed its check-in (deadline tick 1051, noticed at 1101)
+```
+
+The ticks are those of the run before the restart.
+
+**Tickless idle.** With every task waiting, idle stretches the tick period up to 255 ms, and the
+check only runs on a tick. So while a task is watched, idle's stretch ends at the watchdog's next
+look at the latest (`watchdog::cap`): a missed deadline is noticed within 100 ms, and the hardware
+watchdog gets its `wdr` at least every 100 ms, well inside its 0.5 s.
+
+**Testing it.** `--features watchdog` builds a worker that is watched with a 200 ms period and checks
+in every 50 ms. After eight check-ins it pauses for 400 ms, unwatched. Once it has received an `h`
+on the serial port, it says so and waits for a notification nobody sends. It hangs only on the key,
+so a run has exactly one restart. hil's `--mode watchdog` sends the `h` after the pause, and its 9
+checks are:
+
+- the pause didn't restart the board;
+- the board restarted exactly once, after the worker stopped;
+- the note came right after the second banner and named task 1;
+- the deadline was one period after the last check-in;
+- the stop was noticed within 100 ms of the deadline;
+- the worker checked in again after the restart.
+
+On the board the worker stopped at 851 ms, its deadline was 1051, and the watchdog noticed it at
+1101, at its first look after the deadline. Built without the cap, the same run noticed it at 1106:
+the tick had stretched the full 255 ms from 851. That's within 100 ms here only because the stretch
+began at the worker's last check-in; if a stretch began just before a deadline, it would end up to
+254 ms after it.
+
+**What it costs.** In the demo, which watches nothing, the hil numbers didn't move: busy 1.22 %,
+worst wake 148 µs, key 68 µs, and the prims image's latencies are the same too. In the demo the boot
+report adds 80 B of RAM, for its strings (string constants live in RAM on the AVR). The demo's flash went from 21 544 to
+21 366 B: with the second print in `main`, the compiler inlined the banner's formatting there
+instead of keeping it as a 1 116 B function, which saved more than the note's code adds. The
+benchmarks leave the module out.
+
 ## Measuring (M6) and testing (M7)
 
 | Analyser channel (silkscreen) | Mega pin | Signal |
@@ -1731,6 +1804,7 @@ cargo build --release --features bench-detail   # bench plus next_task/pick timi
 cargo build --release --features bench-preempt && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-preempt.elf
 cargo build --release --features inversion && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
 cargo build --release --features prims && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
+cargo build --release --features watchdog && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-watchdog.elf
 
 # Flash the demo and open the serial console at 57600 baud: t = top, h = help
 cargo run --release
@@ -1741,6 +1815,7 @@ uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rto
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt  # banner only
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-prims.elf --mode prims
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-watchdog.elf --mode watchdog  # sends h: one restart
 
 # Logic analyser: 2 s at 4 MHz, then tick jitter, real clock, ISR latency, task timeline,
 # awake time, wake-ups/s and the gaps between tick interrupts (tickless idle stretches them)

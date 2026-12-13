@@ -133,6 +133,12 @@ LOCKS = re.compile(
 )
 OVERFLOW = re.compile(r"stack overflow: task (\d+) wrote into the last (\d+) bytes of its (\d+) B stack")
 DIVE = re.compile(r"overflow test: (\d+) levels deep, stack (\d+) B")
+CHECKED_IN = re.compile(r"watchdog test: worker checked in (\d+) times, t=(\d+) ms")
+PAUSED = re.compile(r"watchdog test: worker paused (\d+) ms unwatched, t=(\d+) ms")
+STOPPED = re.compile(r"watchdog test: worker stops checking in at t=(\d+) ms")
+WDT_NOTE = re.compile(r"watchdog reset: task (\d+) missed its check-in \(deadline tick (\d+), noticed at (\d+)\)")
+WDT_PERIOD_MS = 200  # src/watchdog_test.rs: worker's period
+WDT_LOOK_MS = 100  # src/watchdog.rs CHECK_EVERY: the most a missed deadline can go unnoticed
 INVERSION = re.compile(
     r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
     r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
@@ -201,25 +207,28 @@ def flash(port, elf):
     sys.exit(2)
 
 
-def capture(port, baud, seconds, key_after_reports=None):
-    """Serial lines for `seconds`. With `key_after_reports=(n, key)`, sends `key` once the
-    n-th demo report line has arrived (the demo's shell answers `t` with a top table)."""
+def capture(port, baud, seconds, key_after=None):
+    """Serial lines for `seconds`. With `key_after=(pattern, n, key)`, sends `key` once the
+    n-th line matching `pattern` has arrived: the demo's shell answers `t` after the second
+    report with a top table, and the watchdog image's worker stops checking in on `h`."""
     import serial  # pyserial
 
     try:
         # Opening the port asserts DTR, which resets the Mega: we see it from the banner.
         with serial.Serial(port, baud, timeout=0.5) as ser:
             end = time.monotonic() + seconds
-            lines, reports = [], 0
+            lines, seen = [], 0
             while time.monotonic() < end:
                 raw = ser.readline()
                 if raw:
                     line = raw.decode("ascii", "replace").rstrip()
                     lines.append(line)
-                    reports += bool(REPORT.search(line))
-                    if key_after_reports and reports == key_after_reports[0]:
-                        ser.write(key_after_reports[1])
-                        key_after_reports = None
+                    if key_after:
+                        pattern, n, key = key_after
+                        seen += bool(pattern.search(line))
+                        if seen == n:
+                            ser.write(key)
+                            key_after = None
             return lines
     except serial.SerialException as e:
         print(f"serial port {port}: {e} (is deskled or a serial monitor holding it?)", file=sys.stderr)
@@ -378,6 +387,47 @@ def check_overflow(lines):
         "halted after the report": bool(reports) and reports[0][0] == len(lines) - 1,
         f"caught on the first dive into the guard (past {limit} B)": len(dives) >= 2
         and metrics["stack_before_report"] <= limit < metrics["stack_reported"],
+    })
+    return metrics, checks
+
+
+def check_watchdog(lines):
+    """The watchdog build's worker (src/watchdog_test.rs) checks in every 50 ms with a 200 ms
+    period and pauses once for 400 ms, unwatched. hil sends `h` after the pause line, and the
+    worker stops checking in. The board must restart exactly once, after that, and the next
+    boot must print the watchdog's note: task 1, a deadline one period after the last
+    check-in, noticed within 100 ms of it. Then the worker runs as before."""
+    banners = [i for i, l in enumerate(lines) if BANNER.search(l)]
+    stops = [(i, m) for i, m in enumerate(map(STOPPED.search, lines)) if m]
+    notes = [(i, m) for i, m in enumerate(map(WDT_NOTE.search, lines)) if m]
+    pauses = [i for i, l in enumerate(lines) if PAUSED.search(l)]
+    restart = banners[1] if len(banners) >= 2 else None
+    stop_at = int(stops[0][1][1]) if stops else None
+    task, deadline, noticed = (int(notes[0][1][g]) for g in (1, 2, 3)) if notes else (None,) * 3
+    metrics = {
+        "boots": len(banners),
+        "stopped_at_ms": stop_at,
+        "note": None if task is None else {"task": task, "deadline": deadline, "noticed": noticed},
+        # The last check-in was in the tick the stop line prints, or the one before.
+        "deadline_after_stop_ms": None if task is None or stop_at is None else deadline - stop_at,
+        "noticed_after_deadline_ms": None if task is None else noticed - deadline,
+    }
+    first_boot = lambda i: restart is None or i < restart
+    checks = booted(lines, "watchdog")
+    del checks["booted once (no restarts)"]
+    checks.update({
+        "the 400 ms unwatched pause didn't restart the board": bool(pauses) and first_boot(pauses[0])
+        and bool(stops) and pauses[0] < stops[0][0],
+        "the worker stopped checking in once, on the first boot": len(stops) == 1 and first_boot(stops[0][0]),
+        "restarted exactly once, after it stopped": len(banners) == 2 and bool(stops) and stops[0][0] < restart,
+        "the next boot printed the note, for task 1 (worker)": len(notes) == 1 and notes[0][0] == restart + 1
+        and task == 1,
+        f"the deadline was {WDT_PERIOD_MS} ms after the last check-in": metrics["deadline_after_stop_ms"]
+        in (WDT_PERIOD_MS - 1, WDT_PERIOD_MS),
+        f"noticed within {WDT_LOOK_MS} ms of the deadline": metrics["noticed_after_deadline_ms"] is not None
+        and 1 <= metrics["noticed_after_deadline_ms"] <= WDT_LOOK_MS,
+        "the worker checks in again after the restart": restart is not None
+        and any(CHECKED_IN.search(l) for l in lines[restart:]),
     })
     return metrics, checks
 
@@ -543,7 +593,8 @@ def main():
     ap.add_argument("--port", default=os.environ.get("MEGA_PORT", "COM3"))
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
-    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow", "prims"], required=True)
+    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow", "prims", "watchdog"],
+                    required=True)
     ap.add_argument("--seconds", type=float, help="how long to read (default 6, prims 12: a round takes 2.6 s)")
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--gate", action="append", default=[], metavar="NAME=VALUE",
@@ -563,7 +614,8 @@ def main():
     if not args.no_flash:
         flash(args.port, args.elf)
     seconds = args.seconds or (12 if args.mode == "prims" else 6)
-    lines = capture(args.port, args.baud, seconds, (2, KEY_BURST) if args.mode == "demo" else None)
+    key_after = {"demo": (REPORT, 2, KEY_BURST), "watchdog": (PAUSED, 1, b"h")}.get(args.mode)
+    lines = capture(args.port, args.baud, seconds, key_after)
     if args.log:
         Path(args.log).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -577,6 +629,8 @@ def main():
         metrics, checks = check_overflow(lines)
     elif args.mode == "prims":
         metrics, checks = check_prims(lines, gates)
+    elif args.mode == "watchdog":
+        metrics, checks = check_watchdog(lines)
     else:
         metrics, checks = check_preempt(lines)
 

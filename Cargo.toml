@@ -25,6 +25,9 @@ overflow = []
 # Replace the demo with rounds that check task notifications, event groups and software
 # timers on the board.
 prims = []
+# Replace the demo with a watched task that stops checking in when told to, to show the task
+# watchdog noticing it and restarting the board.
+watchdog = []
 
 [dependencies]
 panic-halt = "1.0.0"

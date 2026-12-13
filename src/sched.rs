@@ -108,8 +108,9 @@ pub type Stack = [u8; STACK_SIZE];
 
 /// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, the
 /// `inversion` build idle plus low, medium and high, the `prims` build idle plus driver,
-/// four waiters and the timer daemon, and the `overflow` build idle plus the task that
-/// overruns its stack.
+/// four waiters and the timer daemon, the `overflow` build idle plus the task that
+/// overruns its stack, and the `watchdog` build idle plus a watched worker and the task
+/// that tells it to stop checking in.
 pub const TASKS: usize = if cfg!(feature = "bench") {
     3
 } else if cfg!(feature = "inversion") {
@@ -118,6 +119,8 @@ pub const TASKS: usize = if cfg!(feature = "bench") {
     7
 } else if cfg!(feature = "overflow") {
     2
+} else if cfg!(feature = "watchdog") {
+    3
 } else {
     6
 };
@@ -368,6 +371,8 @@ extern "C" fn on_tick(sp: u16) -> u32 {
     unsafe { *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I };
     tick::advance();
     probe::toggle_tick();
+    #[cfg(not(feature = "bench"))]
+    crate::watchdog::on_tick();
     unsafe {
         let k = k();
         if k.current == MAIN {
@@ -590,6 +595,9 @@ pub extern "C" fn idle() -> ! {
             // keeps its gaps shorter than the run clock's wrap (see `run_clock`).
             #[cfg(not(feature = "bench"))]
             run_clock::charge(IDLE);
+            #[cfg(not(feature = "bench"))]
+            tick::stretch_until(crate::watchdog::cap(k().next_wake));
+            #[cfg(feature = "bench")]
             tick::stretch_until(k().next_wake);
             asm!("cbi 0x02, 4", "sei", "sleep");
         }
