@@ -39,6 +39,8 @@ jobs:
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
           cargo build --release --features watchdog
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-watchdog.elf
+          cargo build --release --features suspend
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-suspend.elf
           cargo build --release
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-demo.elf
 
@@ -71,6 +73,12 @@ jobs:
           uv run --no-project --with pyserial python tools/hil.py
           --elf target/fw/mega-rtos-watchdog.elf --mode watchdog
           --log target/hil/watchdog.log > target/hil/watchdog.json
+
+      - name: Tasks suspended, resumed and deleted on the board
+        run: >
+          uv run --no-project --with pyserial python tools/hil.py
+          --elf target/fw/mega-rtos-suspend.elf --mode suspend
+          --log target/hil/suspend.log > target/hil/suspend.json
 
       # The demo runs last, so it's what stays on the board afterwards.
       - name: Demo checks on the board

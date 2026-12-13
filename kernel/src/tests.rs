@@ -1250,3 +1250,223 @@ fn a_stream_send_from_an_interrupt_drops_what_does_not_fit_and_asks_for_the_wake
 fn a_trigger_level_above_the_size_is_caught() {
     let _ = StreamBuffer::<4>::new(5);
 }
+
+// --- suspend, resume, delete ---------------------------------------------------------
+
+#[test]
+fn a_suspended_task_is_not_picked_until_resumed() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    run(&mut s, 1);
+    assert!(!unsafe { s.suspend(2) }, "not the current task");
+    assert!(s.suspended(2) && s.pick() != 2);
+    assert!(unsafe { s.resume(2) }, "back, and it outranks task 1");
+    assert_eq!((s.prio[2], s.pick()), (3, 2));
+    assert!(!unsafe { s.resume(2) }, "not suspended: nothing to do");
+}
+
+#[test]
+fn a_task_that_suspends_itself_must_switch() {
+    let mut s = sched([3, 1, 1, 1, 1]);
+    run(&mut s, 1);
+    assert!(unsafe { s.suspend(1) });
+    assert_ne!(s.pick(), 1);
+}
+
+#[test]
+fn a_wake_up_reaches_a_suspended_task_which_runs_when_resumed() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let sem = Semaphore::new(0);
+    run(&mut s, 2);
+    assert!(unsafe { s.take(&sem) });
+    run(&mut s, 1);
+    unsafe { s.suspend(2) };
+    assert!(!unsafe { s.give(&sem) }, "it outranks nobody now");
+    assert_eq!((s.state[2], unsafe { sem.waiters() }), (State::Ready, 0));
+    assert_ne!(s.pick(), 2);
+    assert!(unsafe { s.resume(2) });
+}
+
+#[test]
+fn a_sleep_goes_on_while_its_task_is_suspended() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    run(&mut s, 2);
+    unsafe { s.sleep(10) };
+    run(&mut s, 1);
+    unsafe { s.suspend(2) };
+    assert!(!unsafe { s.resume(2) }, "resumed early: it sleeps on");
+    assert_eq!(s.state[2], State::Sleeping);
+    unsafe { s.suspend(2) };
+    assert!(!unsafe { s.wake_due(10, 1) }, "due while suspended: nothing to switch to");
+    assert_eq!(s.state[2], State::Ready);
+    assert!(unsafe { s.resume(2) });
+}
+
+#[test]
+fn a_suspended_waiter_lends_no_priority() {
+    let mut s = sched([1, 2, 3, 1, 1]);
+    let (a, b) = (Mutex::new(), Mutex::new());
+    run(&mut s, 1);
+    assert!(!unsafe { s.lock(&a) });
+    run(&mut s, 2);
+    assert!(!unsafe { s.lock(&b) });
+    assert!(unsafe { s.lock(&a) });
+    unsafe { s.block(a.chan()) };
+    run(&mut s, 3);
+    assert!(unsafe { s.lock(&b) });
+    unsafe { s.block(b.chan()) };
+    assert_eq!((s.prio[1], s.prio[2]), (3, 3), "lent down the chain");
+    run(&mut s, 4);
+    unsafe { s.suspend(3) };
+    assert_eq!((s.prio[1], s.prio[2]), (2, 2), "task 3's priority is withdrawn");
+    assert!(unsafe { s.resume(3) }, "task 1, lent 3 again, outranks task 4");
+    assert_eq!((s.prio[1], s.prio[2], s.prio[3]), (3, 3, 3), "and lent again");
+}
+
+#[test]
+fn a_suspended_owner_is_not_raised_until_it_is_resumed() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let m = Mutex::new();
+    run(&mut s, 1);
+    assert!(!unsafe { s.lock(&m) });
+    run(&mut s, 3);
+    unsafe { s.suspend(1) };
+    run(&mut s, 2);
+    assert!(unsafe { s.lock(&m) });
+    unsafe { s.block(m.chan()) };
+    assert!(s.suspended(1), "a waiter doesn't bring it back");
+    run(&mut s, 3);
+    assert!(unsafe { s.resume(1) });
+    assert_eq!(s.prio[1], 3);
+}
+
+#[test]
+fn unlock_passes_over_a_suspended_waiter_which_takes_the_mutex_when_resumed() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let m = Mutex::new();
+    run(&mut s, 1);
+    assert!(!unsafe { s.lock(&m) });
+    run(&mut s, 2);
+    assert!(unsafe { s.lock(&m) });
+    unsafe { s.block(m.chan()) };
+    run(&mut s, 1);
+    unsafe { s.suspend(2) };
+    assert!(!unsafe { s.unlock(&m) });
+    assert_eq!(unsafe { (m.owner(), m.waiters()) }, (NONE, 1), "free, with task 2 still waiting");
+    // Another task may have it meanwhile.
+    run(&mut s, 3);
+    assert!(!unsafe { s.lock(&m) });
+    assert!(!unsafe { s.unlock(&m) });
+    run(&mut s, 1);
+    assert!(unsafe { s.resume(2) });
+    assert_eq!(unsafe { (m.owner(), m.waiters()) }, (2, 0));
+    assert_eq!((s.state[2], s.wants[2].is_null()), (State::Ready, true));
+}
+
+#[test]
+fn a_suspended_waiter_times_out_of_a_free_mutex() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let m = Mutex::new();
+    run(&mut s, 1);
+    assert!(!unsafe { s.lock(&m) });
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.lock_until(&m, 5, 0) }, Timed::Waiting);
+    run(&mut s, 1);
+    unsafe { s.suspend(2) };
+    assert!(!unsafe { s.unlock(&m) });
+    assert!(!unsafe { s.wake_due(5, 1) });
+    assert_eq!(unsafe { (m.owner(), m.waiters()) }, (NONE, 0));
+    assert!(!unsafe { s.resume(3) });
+    assert!(unsafe { s.resume(2) });
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.lock_until(&m, 5, 5) }, Timed::Done(()), "late, but free");
+}
+
+#[test]
+fn a_deleted_task_leaves_what_it_waited_for_and_stays_gone() {
+    let mut s = sched([1, 3, 3, 3, 1]);
+    let (sem, m) = (Semaphore::new(0), Mutex::new());
+    run(&mut s, 1);
+    assert!(!unsafe { s.lock(&m) });
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.lock_until(&m, 9, 0) }, Timed::Waiting);
+    run(&mut s, 3);
+    assert!(unsafe { s.take(&sem) });
+    run(&mut s, 4);
+    unsafe { s.sleep(7) };
+    run(&mut s, 5);
+    assert_eq!(s.prio[1], 3);
+    for t in [2, 3, 4] {
+        assert!(!unsafe { s.delete(t) });
+    }
+    assert_eq!(s.prio[1], 1, "the mutex's owner gives the priority back");
+    assert_eq!(unsafe { (sem.waiters(), m.waiters()) }, (0, 0));
+    assert_eq!(s.sleepers, NONE);
+    assert!(!unsafe { s.give(&sem) });
+    for t in [2, 3, 4] {
+        assert!(!unsafe { s.resume(t) });
+        assert!(s.suspended(t));
+    }
+    assert!(unsafe { s.delete(5) }, "itself: switch away");
+}
+
+#[test]
+fn suspending_a_waiter_can_leave_the_current_task_outranked() {
+    let mut s = sched([1, 3, 2, 1, 1]);
+    let m = Mutex::new();
+    run(&mut s, 1);
+    assert!(!unsafe { s.lock(&m) });
+    run(&mut s, 2);
+    assert!(unsafe { s.lock(&m) });
+    unsafe { s.block(m.chan()) };
+    run(&mut s, 1); // at 3, lent: task 3 (2) is Ready and waits its turn
+    assert!(unsafe { s.suspend(2) }, "back at 1, so task 3 is above");
+    assert_eq!((s.prio[1], s.pick()), (1, 3));
+}
+
+#[test]
+fn a_timeout_gives_a_suspended_owner_no_priority_back() {
+    let mut s = sched([1, 1, 3, 1, 1]);
+    let m = Mutex::new();
+    assert!(lock(&mut s, 1, &m));
+    assert_eq!(lock_until(&mut s, 2, &m, 10, 0), Timed::Waiting);
+    run(&mut s, 3);
+    assert!(!unsafe { s.suspend(1) });
+    // The waiter gives up, and the owner's priority is worked out again.
+    tick(&mut s, 3, 10);
+    assert_eq!(s.state[2], State::Ready);
+    assert!(s.suspended(1), "a timeout must not bring the owner back");
+    unsafe { s.resume(1) };
+    assert_eq!(s.prio[1], 1);
+}
+
+#[test]
+fn a_deleted_mutex_holder_stays_gone() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let m = Mutex::new();
+    run(&mut s, 1);
+    assert!(!unsafe { s.lock(&m) });
+    run(&mut s, 3);
+    assert!(!unsafe { s.delete(1) });
+    run(&mut s, 2);
+    assert!(unsafe { s.lock(&m) });
+    unsafe { s.block(m.chan()) };
+    run(&mut s, 3);
+    assert!(!unsafe { s.resume(1) }, "deleted, not suspended: its waiter doesn't bring it back");
+    assert!(s.suspended(1));
+}
+
+#[test]
+fn suspend_and_resume_before_the_first_switch_ask_for_none() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    assert!(!unsafe { s.suspend(2) });
+    assert!(!unsafe { s.resume(2) });
+    assert_eq!((s.prio[2], s.pick()), (3, 2));
+}
+
+#[test]
+#[should_panic(expected = "idle can't be suspended")]
+fn suspending_idle_is_caught() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    run(&mut s, 1);
+    unsafe { s.suspend(IDLE) };
+}

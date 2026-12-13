@@ -79,6 +79,17 @@ watchdog reset: task 1 missed its check-in (deadline tick 1051, noticed at 1101)
 watchdog test: worker checked in 4 times, t=201 ms
 """
 
+# The board's lines from 2026-12-13.
+SUSPEND_ROUND = """\
+suspend: a notified task waited for resume yes, then ran at once yes after 52 us
+suspend: a task that suspended itself ran on only once resumed yes
+suspend: a sleep resumed early ran on time yes, one resumed late ran at once yes
+suspend: a busy task stopped dead yes and went on yes
+suspend: a mutex waiter's lent priority was taken back yes, unlock passed it over yes, resume handed it over yes
+suspend: a deleted task stayed gone yes, a give past a deleted waiter stayed in the semaphore yes
+"""
+SUSPEND_LOG = "mega-rtos suspend: 6 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)\n" + SUSPEND_ROUND * 3
+
 INVERSION_LOG = """\
 mega-rtos inversion: 4 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 inversion: semaphore wait 22676-22676 us (low at prio 1), mutex wait 2184-2184 us (low at prio 3), 3 rounds each; \
@@ -352,6 +363,25 @@ class TestHilParsers(unittest.TestCase):
         # A third boot: it kept restarting.
         _, checks = hil.check_watchdog(lines + lines[5:6])
         self.assertFalse(checks["restarted exactly once, after it stopped"])
+
+    def test_suspend(self):
+        metrics, checks = hil.check_suspend(SUSPEND_LOG.splitlines())
+        self.assertEqual((metrics["rounds"], metrics["resume_wake_us"]), (3, [52, 52]))
+        self.assertTrue(all(checks.values()), checks)
+        self.assertEqual(len(checks), 16)
+        # One "no" in one round fails its check and no other.
+        lines = SUSPEND_LOG.splitlines()
+        for i in range(1, 7):
+            for n in range(lines[i].count(" yes")):
+                parts = lines[i].split(" yes")
+                bad = " yes".join(parts[: n + 1]) + " no" + " yes".join([""] + parts[n + 1 :])
+                _, checks = hil.check_suspend(lines[:i] + [bad] + lines[i + 1 :])
+                self.assertEqual([ok for ok in checks.values() if not ok], [False], bad)
+        # Too few rounds, or a board that only printed its banner.
+        _, checks = hil.check_suspend(lines[:13])
+        self.assertFalse(checks["at least 3 rounds"])
+        _, checks = hil.check_suspend(lines[:1])
+        self.assertEqual(sum(checks.values()), 3, checks)
 
     def test_overflow(self):
         metrics, checks = hil.check_overflow(OVERFLOW_LOG.splitlines())

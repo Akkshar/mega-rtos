@@ -112,6 +112,10 @@ struct Model {
     owner: [Option<usize>; MUTEXES],
     /// The owner's locks of a recursive mutex beyond the first.
     again: [u8; MUTEXES],
+    /// Suspended or deleted: priority 0, so it never runs.
+    off: [bool; N],
+    /// Deleted: off for good.
+    gone: [bool; N],
     queue: VecDeque<u16>,
     stream: VecDeque<u8>,
     bits: u32,
@@ -126,12 +130,21 @@ impl Model {
     /// smallest assignment that satisfies those rules.
     fn prio(&self) -> [u8; N] {
         let mut p = self.base;
+        for t in 0..N {
+            if self.off[t] {
+                p[t] = 0;
+            }
+        }
         loop {
             let mut changed = false;
             for t in 0..N {
                 if let Task::Blocked(Wait::Mutex(m), _) = self.task[t] {
-                    let o = self.owner[m].expect("a mutex somebody waits for has an owner");
-                    if p[t] > p[o] {
+                    // Free only if every task waiting for it was suspended when it was released.
+                    let Some(o) = self.owner[m] else {
+                        assert!(self.waiting(Wait::Mutex(m)).iter().all(|&w| self.off[w]));
+                        continue;
+                    };
+                    if !self.off[o] && p[t] > p[o] {
                         p[o] = p[t];
                         changed = true;
                     }
@@ -218,6 +231,10 @@ struct Seen {
     relocks: u32,
     /// Stream buffer sends that fitted only in part, from tasks and interrupts.
     cut: u32,
+    suspends: u32,
+    /// Resumes that took a mutex freed while the task was suspended.
+    freed: u32,
+    deletes: u32,
 }
 
 struct World {
@@ -279,6 +296,8 @@ impl World {
             sem: [unsafe { sems[0].count() }, 0],
             owner: [None; MUTEXES],
             again: [0; MUTEXES],
+            off: [false; N],
+            gone: [false; N],
             queue: VecDeque::new(),
             stream: VecDeque::new(),
             bits: 0,
@@ -374,7 +393,11 @@ impl World {
 
     fn step(&mut self) {
         let r = self.rng.below(100);
-        if r < 20 || (r >= 30 && self.me() == IDLE) {
+        if r >= 80 && self.me() == IDLE {
+            // Idle may resume: otherwise a run with every task suspended would stay stuck.
+            let t = self.some_task();
+            self.resume(t);
+        } else if r < 20 || (r >= 30 && self.me() == IDLE) {
             self.tick();
         } else if r < 30 {
             self.interrupt();
@@ -527,7 +550,39 @@ impl World {
             let i = held[self.rng.below(held.len() as u64) as usize];
             return self.unlock(i);
         }
-        match self.rng.below(18) {
+        match self.rng.below(21) {
+            18 => {
+                // Less often than resume, or half the tasks would be suspended at a time.
+                if self.rng.chance(40) {
+                    let waiting: Vec<usize> =
+                        (1..N).filter(|&t| matches!(self.m.task[t], Task::Blocked(Wait::Mutex(_), _))).collect();
+                    // Half the time one that waits for a mutex, so that some are freed
+                    // past a suspended waiter.
+                    let t = if !waiting.is_empty() && self.rng.chance(50) {
+                        waiting[self.rng.below(waiting.len() as u64) as usize]
+                    } else {
+                        self.some_task()
+                    };
+                    self.suspend(t);
+                }
+            }
+            19 => {
+                let stranded: Vec<usize> = (1..N)
+                    .filter(|&t| matches!(self.m.task[t], Task::Blocked(Wait::Mutex(i), _) if self.m.owner[i].is_none()))
+                    .collect();
+                // Often one whose mutex was freed meanwhile, before somebody else takes it.
+                let t = if !stranded.is_empty() && self.rng.chance(70) { stranded[0] } else { self.some_task() };
+                self.resume(t);
+            }
+            20 => {
+                // Rarely, as a deleted task stays gone for the rest of the run; a mutex
+                // holder rarer still, as what it holds stays held.
+                let t = self.some_task();
+                let holds = self.m.owner.contains(&Some(t));
+                if self.rng.chance(10) && (!holds || self.rng.chance(20)) {
+                    self.delete(t);
+                }
+            }
             15 => {
                 // Up to more than fits, so some sends have to wait part way through.
                 let len = 1 + self.rng.below(SCAP as u64 + 2) as usize;
@@ -717,7 +772,8 @@ impl World {
             self.seen.relocks += 1;
         } else {
             let p = self.m.prio();
-            next = self.m.waiting(Wait::Mutex(i)).into_iter().max_by_key(|&t| (p[t], std::cmp::Reverse(t)));
+            let waiting = self.m.waiting(Wait::Mutex(i)).into_iter().filter(|&t| !self.m.off[t]);
+            next = waiting.max_by_key(|&t| (p[t], std::cmp::Reverse(t)));
             self.m.owner[i] = next;
             if let Some(n) = next {
                 self.m.task[n] = Task::Ready;
@@ -777,6 +833,62 @@ impl World {
                 self.switch();
             }
         }
+    }
+
+    fn some_task(&mut self) -> usize {
+        1 + self.rng.below(N as u64 - 1) as usize
+    }
+
+    fn suspend(&mut self, t: usize) {
+        self.m.off[t] = true;
+        let flag = unsafe { self.s.suspend(t) };
+        self.note(format!("suspend t{t} -> {flag}"));
+        self.seen.suspends += 1;
+        self.switch_after_stopping("suspend", t, flag);
+    }
+
+    /// What `suspend` and `delete` of `t` returned.
+    fn switch_after_stopping(&mut self, what: &str, t: usize, flag: bool) {
+        if t == self.me() {
+            assert!(flag, "{what}: a task that stops itself must switch");
+            self.switch();
+        } else {
+            self.switch_if(what, flag);
+        }
+    }
+
+    fn resume(&mut self, t: usize) {
+        let was_off = self.m.off[t] && !self.m.gone[t];
+        if was_off {
+            self.m.off[t] = false;
+            if let Task::Blocked(Wait::Mutex(i), _) = self.m.task[t] {
+                if self.m.owner[i].is_none() {
+                    self.m.owner[i] = Some(t);
+                    self.m.task[t] = Task::Ready;
+                    self.seen.freed += 1;
+                }
+            }
+        }
+        let flag = unsafe { self.s.resume(t) };
+        self.note(format!("resume t{t} -> {flag}"));
+        if was_off {
+            self.switch_if("resume", flag);
+        } else {
+            assert!(!flag, "resume: nothing to do, yet a switch");
+        }
+    }
+
+    fn delete(&mut self, t: usize) {
+        self.m.off[t] = true;
+        self.m.gone[t] = true;
+        self.m.task[t] = Task::Ready;
+        self.m.base[t] = 0;
+        self.m.got[t] = None;
+        self.doing[t] = Doing::Nothing;
+        let flag = unsafe { self.s.delete(t) };
+        self.note(format!("delete t{t} -> {flag}"));
+        self.seen.deletes += 1;
+        self.switch_after_stopping("delete", t, flag);
     }
 
     fn bytes(&self, first: u8, len: usize) -> Vec<u8> {
@@ -1118,6 +1230,7 @@ impl World {
         let me = s.current;
         assert!(me < N, "nobody runs");
         assert_eq!(m.task[me], Task::Ready, "t{me} runs but isn't Ready");
+        assert!(!m.off[me], "t{me} runs while suspended or deleted");
         for t in 0..N {
             if m.task[t] == Task::Ready {
                 assert!(p[t] <= p[me], "t{t} (priority {}) is Ready while t{me} ({}) runs", p[t], p[me]);
@@ -1196,12 +1309,17 @@ fn random_runs_match_the_model() {
         all.dropped += s.dropped;
         all.relocks += s.relocks;
         all.cut += s.cut;
+        all.suspends += s.suspends;
+        all.freed += s.freed;
+        all.deletes += s.deletes;
     }
     println!("{all:?}");
     // The full run must reach every case; a single replayed seed needn't.
     if seeds().count() >= 100 {
         assert!(all.blocked.iter().all(|&b| b >= 100), "too few blocked calls of some kind: {all:?}");
-        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped, all.relocks, all.cut];
+        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped, all.relocks, all.cut, all.suspends, all.deletes];
+        // Rare: a mutex's every waiter suspended, its release, and a resume before a lock.
+        assert!(all.freed >= 10, "a freed mutex is barely ever handed over by resume: {all:?}");
         assert!(floors.iter().all(|&n| n >= 50), "a case is barely reached: {all:?}");
     }
 }

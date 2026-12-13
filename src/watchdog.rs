@@ -88,6 +88,14 @@ pub fn unwatch() {
     interrupt::free(|_| unsafe { (*&raw mut WATCH).unwatch(sched::current()) })
 }
 
+/// Stops watching `task`, which is being deleted and will never check in again.
+/// Interrupts must be off.
+#[allow(dead_code)]
+pub unsafe fn forget(task: usize) {
+    // SAFETY: interrupts are off; only this module touches WATCH.
+    unsafe { (*&raw mut WATCH).unwatch(task) }
+}
+
 /// WDTCSR (0x60) can only be changed within four cycles of writing WDCE and WDE to it, so the
 /// two stores are one piece of assembly rather than two register writes the compiler might
 /// pull apart. Interrupts must be off.

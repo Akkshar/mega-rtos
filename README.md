@@ -31,6 +31,7 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 | Task notifications, 32 bits per task | `xTaskNotify()`, `xTaskNotifyWait()` | `notify()`, `notify_wait()` |
 | Event groups: wait for any or all of a set of bits | `xEventGroupWaitBits()` | `EventGroup` |
 | Software timers, one-shot or periodic, run by a daemon task | `xTimerCreate()`, the timer service task | `timers::Timer` |
+| [Suspend, resume and delete](#suspend-resume-and-delete) a task, itself included | `vTaskSuspend()`, `vTaskResume()`, `vTaskDelete()` | `suspend()`, `resume()`, `delete()` |
 | A timeout on every blocking call | the `xTicksToWait` argument | `take_timeout()`, `lock_timeout()`, `receive_timeout()`, … |
 | Calls from interrupts; the switch they cause waits for a software interrupt | `xSemaphoreGiveFromISR()` and friends, `portYIELD_FROM_ISR()` (PendSV on a Cortex-M) | `give_from_isr()`, `send_from_isr()`, `set_from_isr()`, `notify_from_isr()`, `Timer::start_from_isr()`; INT6 |
 | Tickless idle | `configUSE_TICKLESS_IDLE` | the idle task stretches Timer1's period |
@@ -60,18 +61,19 @@ size is the current build's. The board is a clone whose ceramic resonator runs t
 | Priority inversion: a high-priority task waits for a lock a low one holds, while a medium one runs | 22 676 µs with a semaphore, **2 184 µs** with the mutex |
 | Software timer: callback after the tick it expires on | 96 µs at most |
 | Demo with six tasks: CPU busy, tick interrupts | 1.22 %; 18 per second instead of 1 000 (tickless) |
-| Demo image | 21 366 B flash (8.2 %), 3 148 B RAM (38.4 %) |
+| Demo image | 21 430 B flash (8.2 %), 3 148 B RAM (38.4 %) |
 
 ## How it's tested
 
-- **Unit tests** (87) of the scheduler's logic, which lives in its own crate without any hardware
+- **Unit tests** (101) of the scheduler's logic, which lives in its own crate without any hardware
   code and runs on the PC: [the kernel crate](#the-kernel-crate).
 - **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
   crate the way the firmware does, and after every step its whole state is compared with a small
-  reference model. CI runs 400 seeds; 100 000 more found no bug. Of 85 bugs planted in the kernel crate
-  on purpose, the unit tests catch all 96 and the model tests 92 ([details](#model-based-random-tests)).
-- **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds six firmware
-  images, flashes each one and makes 85 checks of what it prints. Each number has a gate a little
+  reference model. CI runs 400 seeds; 100 000 more found no bug. Of 109 bugs planted in the kernel
+  crate on purpose, the unit tests catch all 109 and the model tests 105
+  ([details](#model-based-random-tests)).
+- **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds seven firmware
+  images, flashes each one and makes 101 checks of what it prints. Each number has a gate a little
   above what the board measures now, so a change that makes it a few percent slower fails the run.
 - **Logic analyser**: `tools/la.py` turns a sigrok capture into tick jitter, interrupt latency, a task
   timeline and switch times ([measuring](#measuring-m6-and-testing-m7)).
@@ -312,6 +314,7 @@ Each milestone ends with a number you measured, not just "it works".
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
   | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 148 µs, 26, 68 µs |
+  | suspend | no timing gate: 12 checks that each call does what it should, in three or more rounds ([suspend, resume and delete](#suspend-resume-and-delete)) | 52 µs from `resume` to the resumed task |
   | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 4 for the [recursive mutex](#locking-it-again-a-recursive-mutex), 4 for the [stream buffer](#stream-buffers), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 76 µs, 112 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
@@ -1706,14 +1709,16 @@ unlock. The model shares none of that code or its shortcuts.
 The test also counts how often it reaches the interesting cases, and fails if any count falls below
 a floor. That way a change to the harness can't quietly stop testing them. The 400 runs reach:
 
-- 10 707 blocked calls, at least 649 of each kind;
-- 3 742 waits ended by their deadline, 973 of them waits for a mutex;
-- 715 handovers;
-- a lent priority on 43 778 steps, and one lent down a chain on 18 515;
-- 6 843 switch flags;
-- 2 115 items dropped by a send from an interrupt into a full queue;
-- 2 107 locks of a recursive mutex by the task already holding it;
-- 4 813 stream sends that found room for only part of their bytes.
+- 8 925 blocked calls, at least 572 of each kind;
+- 3 066 waits ended by their deadline, 717 of them waits for a mutex;
+- 570 handovers;
+- a lent priority on 34 788 steps, and one lent down a chain on 11 603;
+- 6 129 switch flags;
+- 2 074 items dropped by a send from an interrupt into a full queue;
+- 1 829 locks of a recursive mutex by the task already holding it;
+- 4 432 stream sends that found room for only part of their bytes;
+- 830 suspends and 193 deletes, and 17 resumes that handed over a mutex freed while its only
+  waiters were suspended.
 
 **What it found in the kernel.** Nothing. Further runs all matched the model at every step:
 
@@ -1721,14 +1726,15 @@ a floor. That way a change to the harness can't quietly stop testing them. The 4
 - 2 000 seeds of 20 000 steps.
 
 Both were run with the first version of the harness (see below), again with the finished one, and
-once more after it learned recursive mutexes and stream buffers: 320 million steps in all.
+once more after it learned recursive mutexes and stream buffers, and again with suspend, resume and
+delete: 400 million steps in all.
 
 **Does it notice a broken kernel?** Earlier milestones left 52 deliberate mutations: small,
 plausible bugs in notifications, event groups, timers and the calls from an interrupt. For this test
 26 more break the core: `pick`'s turn-taking, the sleeper list's order across the wrap, `wake_due`
 and `time_out_due`, lending and giving back priorities down a chain, the handover on unlock, the
-queue's wrap, and which tasks a send or receive wakes. The watchdog, the recursive mutex and
-the stream buffer added theirs later. Each was applied on its own, and the unit
+queue's wrap, and which tasks a send or receive wakes. The watchdog, the recursive mutex, the
+stream buffer and suspend/resume/delete added theirs later. Each was applied on its own, and the unit
 tests and the model test (400 seeds) run against it:
 
 | Mutations of | Count | Unit tests | Model test |
@@ -1741,6 +1747,7 @@ tests and the model test (400 seeds) run against it:
 | the task watchdog (2026-12-13) | 2 | 2 | 2 (its own model test) |
 | the recursive mutex (2026-12-13) | 5 | 5 | 3 |
 | the stream buffer (2026-12-13) | 11 | 11 | 11 |
+| suspend, resume and delete (2026-12-13) | 13 | 13 | 13 |
 
 The model test misses four, which the unit tests cover. Two only change what an interrupt does
 before the scheduler starts (the boot context's priority), which the harness never reaches. The other
@@ -1870,6 +1877,50 @@ deadline got past the model. One changed unit test and one new check in the mode
 it asleep and the fourth wakes it. Two more reach it when its 5 ms timeout comes. Twenty go through
 the eight in order. Four sent by Timer3's compare C interrupt wake it, and it has them 92 µs after
 the compare match. An image that wakes the reader at 1 byte fails the first two of these checks.
+
+## Suspend, resume and delete
+
+Sometimes one task has to stop another: pause a producer while its buffer is being read out, or end
+a task whose job is done.
+
+- `suspend(id)`: the task doesn't run until `resume`. What it was doing goes on: a sleep's or a
+  wait's deadline still passes, and a wake-up still reaches it. A mutex it holds stays held. A task
+  may suspend itself. Calls don't count: one `resume` undoes any number of them.
+- `resume(id)`: the task runs again, at once if it outranks the caller. A task that was suspended
+  in the middle of its work carries on from that instruction.
+- `delete(id)`: the task is gone for good. It leaves whatever it was waiting for, and the
+  [task watchdog](#a-task-watchdog) stops watching it. A mutex it holds is never released, so
+  delete a task only when it holds none. Stacks are static, so the memory isn't reused.
+
+A suspended task that the watchdog watches stops checking in, and the watchdog restarts the board.
+`unwatch` it first (only the task itself can).
+
+**How it works.** No new field. Only the idle task has priority 0 of its own, so a suspended task
+is any other at 0: `pick` never chooses it, and waking it outranks nobody, so neither needed a new
+check. A deleted task is one whose base priority is 0 as well, which `resume` leaves alone. The
+work is in the mutexes:
+
+- A suspended owner stays at 0: a waiter doesn't lend it a priority, and a timeout doesn't give it
+  one back.
+- `unlock` passes over suspended waiters, so a mutex can be free while a task still waits for it.
+  `resume` gives it to that task.
+- Suspending a task that waits for a mutex takes back the priority it lent. That can leave the
+  caller itself outranked, and then `suspend` has to switch. Writing the model test's version of
+  this showed that the first draft didn't.
+
+**Tests.** Fourteen unit tests. The [model test](#model-based-random-tests) suspends, resumes and
+deletes tasks at random, more often ones that wait for a mutex.
+
+**On the board.** `--features suspend` is its own image (`src/suspend.rs`), so that the numbers
+measured in the other images don't move. Each round a driver task suspends another before notifying
+it (it must not run until resumed, and then before `resume` returns: 52 µs), has it suspend
+itself, resumes a sleeper before and after its deadline, stops a task that never waits in the
+middle of its loop, and suspends a task that waits for the driver's mutex. It also checks that a
+task that deleted itself stays gone, and that a `give` isn't lost on a deleted waiter. An image
+that doesn't take the lent priority back fails that one check.
+
+The mutexes' checks for a suspended task cost the other images 28 to 86 bytes of flash. The
+context switch didn't change.
 
 ## Measuring (M6) and testing (M7)
 

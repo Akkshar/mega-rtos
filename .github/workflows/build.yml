@@ -40,6 +40,8 @@ jobs:
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
           cargo build --release --features watchdog
           cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-watchdog.elf
+          cargo build --release --features suspend
+          cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-suspend.elf
           avr-size target/fw/*.elf
 
       - name: Tool tests

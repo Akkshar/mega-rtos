@@ -140,6 +140,35 @@ STOPPED = re.compile(r"watchdog test: worker stops checking in at t=(\d+) ms")
 WDT_NOTE = re.compile(r"watchdog reset: task (\d+) missed its check-in \(deadline tick (\d+), noticed at (\d+)\)")
 WDT_PERIOD_MS = 200  # src/watchdog_test.rs: worker's period
 WDT_LOOK_MS = 100  # src/watchdog.rs CHECK_EVERY: the most a missed deadline can go unnoticed
+# src/suspend.rs prints these six lines each round; each yes/no is a check of its own.
+SUSPEND_ROUNDS = 3
+SUSPEND_LINES = [
+    ("notify", re.compile(r"suspend: a notified task waited for resume (yes|no), then ran at once (yes|no) after (\d+) us"), [
+        "suspend: a suspended task doesn't run when notified",
+        "suspend: resume runs a higher priority task before it returns",
+    ]),
+    ("self", re.compile(r"suspend: a task that suspended itself ran on only once resumed (yes|no)"), [
+        "suspend: a task that suspends itself stops there until resumed",
+    ]),
+    ("sleep", re.compile(r"suspend: a sleep resumed early ran on time (yes|no), one resumed late ran at once (yes|no)"), [
+        "suspend: a sleep resumed before its deadline still ends on it",
+        "suspend: a sleep resumed after its deadline ends at once",
+    ]),
+    ("busy", re.compile(r"suspend: a busy task stopped dead (yes|no) and went on (yes|no)"), [
+        "suspend: a busy task stops in the middle of its loop",
+        "suspend: and goes on after resume",
+    ]),
+    ("mutex", re.compile(r"suspend: a mutex waiter's lent priority was taken back (yes|no), unlock passed it over (yes|no), "
+                         r"resume handed it over (yes|no)"), [
+        "suspend: suspending a mutex waiter takes its lent priority back",
+        "suspend: unlock doesn't hand a mutex to a suspended waiter",
+        "suspend: resume hands over a mutex freed meanwhile",
+    ]),
+    ("delete", re.compile(r"suspend: a deleted task stayed gone (yes|no), a give past a deleted waiter stayed in the semaphore (yes|no)"), [
+        "delete: a task that deleted itself never runs again",
+        "delete: a deleted waiter takes no give",
+    ]),
+]
 INVERSION = re.compile(
     r"inversion: semaphore wait (\d+)-(\d+) us \(low at prio (\d+)\), "
     r"mutex wait (\d+)-(\d+) us \(low at prio (\d+)\), (\d+) rounds each"
@@ -441,6 +470,21 @@ def check_watchdog(lines):
     return metrics, checks
 
 
+def check_suspend(lines):
+    """The suspend build's driver (src/suspend.rs) suspends, resumes and deletes the other
+    tasks and prints, each round, what each did about it."""
+    found = {key: [m for m in map(rx.search, lines) if m] for key, rx, _ in SUSPEND_LINES}
+    rounds = min((len(rows) for rows in found.values()), default=0)
+    wake = [int(m[3]) for m in found["notify"]]
+    metrics = {"rounds": rounds, "resume_wake_us": [min(wake), max(wake)] if wake else None}
+    checks = booted(lines, "suspend")
+    checks[f"at least {SUSPEND_ROUNDS} rounds"] = rounds >= SUSPEND_ROUNDS
+    for key, _, names in SUSPEND_LINES:
+        for group, name in enumerate(names, start=1):
+            checks[name] = bool(found[key]) and all(m[group] == "yes" for m in found[key])
+    return metrics, checks
+
+
 def check_preempt(lines):
     """The bench-preempt build prints only its banner: its tasks spin without yielding,
     and the switch timing comes from the logic analyser (la.py analyze --preempt)."""
@@ -613,7 +657,8 @@ def main():
     ap.add_argument("--port", default=os.environ.get("MEGA_PORT", "COM3"))
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
-    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow", "prims", "watchdog"],
+    ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow", "prims", "watchdog",
+                                       "suspend"],
                     required=True)
     ap.add_argument("--seconds", type=float, help="how long to read (default 6, prims 12: a round takes 2.6 s)")
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
@@ -651,6 +696,8 @@ def main():
         metrics, checks = check_prims(lines, gates)
     elif args.mode == "watchdog":
         metrics, checks = check_watchdog(lines)
+    elif args.mode == "suspend":
+        metrics, checks = check_suspend(lines)
     else:
         metrics, checks = check_preempt(lines)
 

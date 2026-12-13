@@ -106,7 +106,7 @@ pub use kernel::event;
 pub const STACK_SIZE: usize = 320;
 pub type Stack = [u8; STACK_SIZE];
 
-/// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, the
+/// The demo and the `suspend` build run six tasks; the `bench` build runs idle plus a ping-pong pair, the
 /// `inversion` build idle plus low, medium and high, the `prims` build idle plus driver,
 /// five waiters and the timer daemon, the `overflow` build idle plus the task that
 /// overruns its stack, and the `watchdog` build idle plus a watched worker and the task
@@ -318,7 +318,7 @@ extern "C" fn on_switch_request(sp: u16) -> u32 {
     unsafe {
         *((sp as usize + SAVED_SREG) as *mut u8) |= SREG_I;
         if !SWITCH_REQUESTED {
-            return resume(sp, 0); // already switched: carry on
+            return restore(sp, 0); // already switched: carry on
         }
     }
     next_task(sp, 0)
@@ -376,7 +376,7 @@ extern "C" fn on_tick(sp: u16) -> u32 {
     unsafe {
         let k = k();
         if k.current == MAIN {
-            return resume(sp, 0); // `start` hasn't switched to the first task yet
+            return restore(sp, 0); // `start` hasn't switched to the first task yet
         }
 
         // Most ticks wake nobody: one comparison instead of scanning every task.
@@ -392,13 +392,13 @@ extern "C" fn on_tick(sp: u16) -> u32 {
             return next_task(sp, 0);
         }
     }
-    resume(sp, 0) // same task carries on: restore exactly what we saved
+    restore(sp, 0) // same task carries on: restore exactly what we saved
 }
 
 /// What the restore in the switch paths takes: the SP in r25:r24 and, in r22, 0 for a
 /// whole frame or 1 for `yield_now`'s short one.
 #[inline(always)]
-fn resume(sp: u16, short: u8) -> u32 {
+fn restore(sp: u16, short: u8) -> u32 {
     (sp as u32) << 16 | short as u32
 }
 
@@ -415,7 +415,7 @@ unsafe fn wake_sleepers(prio: u8) -> bool {
 }
 
 /// Stores the outgoing SP and its frame kind, picks the next task and returns its SP
-/// and frame kind (`resume`). Called with interrupts off, from the yield path, the tick
+/// and frame kind (`restore`). Called with interrupts off, from the yield path, the tick
 /// or INT6.
 extern "C" fn next_task(sp: u16, short: u8) -> u32 {
     #[cfg(feature = "bench-detail")]
@@ -449,7 +449,7 @@ extern "C" fn next_task(sp: u16, short: u8) -> u32 {
         SLICE_LEFT = SLICE;
         #[cfg(feature = "bench-detail")]
         detail::record(&raw mut detail::NEXT_TASK, t0);
-        resume(SAVED_SP[next], SHORT[next])
+        restore(SAVED_SP[next], SHORT[next])
     }
 }
 
@@ -1241,6 +1241,51 @@ pub unsafe fn wake_from_isr(chan: *const ()) {
             request_switch();
         }
     }
+}
+
+/// Stops task `id` until `resume`. What it was doing goes on: a sleep's or a wait's
+/// deadline still passes and a wake-up still reaches it, but it doesn't run. A mutex it
+/// holds stays held, and a watched task stops checking in, which the task watchdog will
+/// notice. A task may suspend itself.
+#[allow(dead_code)]
+pub fn suspend(id: usize) {
+    assert!(id < TASKS, "no such task");
+    // SAFETY: only tasks call this, so current is a task id; interrupts are off, and
+    // every mutex is a `static`.
+    interrupt::free(|_| unsafe {
+        if k().suspend(id) {
+            yield_now();
+        }
+    });
+}
+
+/// Lets a suspended task run again, at once if it outranks the caller. Nothing for a
+/// task that isn't suspended: calls don't count.
+#[allow(dead_code)]
+pub fn resume(id: usize) {
+    assert!(id < TASKS, "no such task");
+    // SAFETY: as in `suspend`.
+    interrupt::free(|_| unsafe {
+        if k().resume(id) {
+            yield_now();
+        }
+    });
+}
+
+/// Ends task `id` for good: it leaves whatever it waited for and never runs again, and
+/// the task watchdog stops watching it. A mutex it holds is never released, so delete a
+/// task only when it holds none. A task may delete itself; the call then never returns.
+#[allow(dead_code)]
+pub fn delete(id: usize) {
+    assert!(id < TASKS, "no such task");
+    // SAFETY: as in `suspend`.
+    interrupt::free(|_| unsafe {
+        #[cfg(not(feature = "bench"))]
+        crate::watchdog::forget(id);
+        if k().delete(id) {
+            yield_now();
+        }
+    });
 }
 
 /// Context switches so far. With preemption a task can be interrupted halfway

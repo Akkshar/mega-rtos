@@ -6,7 +6,9 @@
 //! `--features prims` to the checks of notifications, event groups and timers
 //! (`prims.rs`), with `--features overflow` to a task that overruns its stack on
 //! purpose (`overflow.rs`), or with `--features watchdog` to a task that stops checking in
-//! with the task watchdog (`watchdog_test.rs`), and starts the scheduler (`sched.rs`).
+//! with the task watchdog (`watchdog_test.rs`), or
+//! with `--features suspend` to tasks that are suspended, resumed and deleted
+//! (`suspend.rs`), and starts the scheduler (`sched.rs`).
 //! Debug pins for the logic analyser:
 //!
 //!   D11 (OC1A)  toggled by Timer1 hardware at every tick (compare match)
@@ -27,7 +29,14 @@
 // test only sleeps: the rest of the kernel and drivers (`top`'s helpers, the LED, the
 // queue) goes unused there.
 #![cfg_attr(
-    any(feature = "bench", feature = "inversion", feature = "overflow", feature = "prims", feature = "watchdog"),
+    any(
+        feature = "bench",
+        feature = "inversion",
+        feature = "overflow",
+        feature = "prims",
+        feature = "watchdog",
+        feature = "suspend"
+    ),
     allow(dead_code)
 )]
 
@@ -37,13 +46,21 @@ const _: () = assert!(
         + cfg!(feature = "overflow") as u8
         + cfg!(feature = "prims") as u8
         + cfg!(feature = "watchdog") as u8
+        + cfg!(feature = "suspend") as u8
         <= 1,
-    "`bench`, `inversion`, `overflow`, `prims` and `watchdog` each replace the demo; build one at a time"
+    "`bench`, `inversion`, `overflow`, `prims`, `watchdog` and `suspend` each replace the demo; build one at a time"
 );
 
 #[cfg(feature = "bench")]
 mod bench;
-#[cfg(not(any(feature = "bench", feature = "inversion", feature = "overflow", feature = "prims", feature = "watchdog")))]
+#[cfg(not(any(
+        feature = "bench",
+        feature = "inversion",
+        feature = "overflow",
+        feature = "prims",
+        feature = "watchdog",
+        feature = "suspend"
+    )))]
 mod demo;
 #[cfg(feature = "inversion")]
 mod inversion;
@@ -62,6 +79,8 @@ mod uart;
 mod watchdog;
 #[cfg(feature = "watchdog")]
 mod watchdog_test;
+#[cfg(feature = "suspend")]
+mod suspend;
 
 use arduino_hal::prelude::*;
 use panic_halt as _;
@@ -79,6 +98,8 @@ const MODE: &str = if cfg!(feature = "bench-preempt") {
     "prims"
 } else if cfg!(feature = "watchdog") {
     "watchdog"
+} else if cfg!(feature = "suspend") {
+    "suspend"
 } else {
     "M5 demo"
 };
@@ -123,7 +144,14 @@ fn main() -> ! {
     unsafe {
         #[cfg(not(feature = "bench"))]
         sched::start_run_clock(dp.TC3);
-        #[cfg(not(any(feature = "bench", feature = "inversion", feature = "overflow", feature = "prims", feature = "watchdog")))]
+        #[cfg(not(any(
+        feature = "bench",
+        feature = "inversion",
+        feature = "overflow",
+        feature = "prims",
+        feature = "watchdog",
+        feature = "suspend"
+    )))]
         demo::spawn(led, serial);
         #[cfg(feature = "prims")]
         {
@@ -139,6 +167,11 @@ fn main() -> ! {
         {
             drop(led);
             watchdog_test::spawn(serial);
+        }
+        #[cfg(feature = "suspend")]
+        {
+            drop(led);
+            suspend::spawn(serial);
         }
         #[cfg(feature = "inversion")]
         {

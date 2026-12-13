@@ -412,7 +412,14 @@ impl<const N: usize> Sched<N> {
         loop {
             unsafe {
                 let owner = *(*m).owner.get();
+                // Freed while every task waiting for it was suspended (`unlock`).
+                if owner == NONE {
+                    return;
+                }
                 assert_unchecked(owner < N);
+                if self.suspended(owner) {
+                    return; // it stays at 0: `resume` works its priority out afresh
+                }
                 let mut due = self.base_prio[owner];
                 for t in 0..N {
                     let w = self.wants[t];
@@ -583,7 +590,7 @@ impl<const N: usize> Sched<N> {
                 let owner = *(*m).owner.get();
                 // A mutex someone waits for has an owner, a task id.
                 assert_unchecked(owner < N);
-                if self.prio[owner] >= prio {
+                if self.suspended(owner) || self.prio[owner] >= prio {
                     return;
                 }
                 self.prio[owner] = prio;
@@ -635,12 +642,27 @@ impl<const N: usize> Sched<N> {
             }
         }
         self.prio[me] = keep;
+        // NONE also if only suspended tasks wait (priority 0, never above `next_prio`):
+        // the mutex is left free, and `resume` gives it to them.
         unsafe { *m.owner.get() = next };
         if next == NONE {
             return false;
         }
         unsafe {
             assert_unchecked(next < N);
+            self.hand_over(m, next);
+        }
+        next_prio > keep
+    }
+
+    /// Makes `next`, which waits for `m`, its owner and Ready.
+    ///
+    /// # Safety
+    /// `next` must be a task id counted in `m`'s waiters.
+    #[inline(always)]
+    unsafe fn hand_over(&mut self, m: &Mutex, next: usize) {
+        unsafe {
+            *m.owner.get() = next;
             *m.waiters.get() -= 1;
         }
         self.wants[next] = null();
@@ -649,7 +671,97 @@ impl<const N: usize> Sched<N> {
         if self.timed[next] {
             unsafe { self.cancel_timeout(next) };
         }
-        next_prio > keep
+    }
+
+    /// Whether task `t` is suspended or deleted. Only idle has priority 0 of its own, so
+    /// any other task at 0 is out of the running: `pick` passes over it, and waking it
+    /// outranks nobody, so neither needs a check of its own.
+    #[inline(always)]
+    pub fn suspended(&self, t: usize) -> bool {
+        t != IDLE && self.prio[t] == 0
+    }
+
+    /// Stops task `t` from running until `resume`, as FreeRTOS's `vTaskSuspend` does.
+    /// What it was doing goes on: a sleep's or a wait's deadline still passes, and a
+    /// wake-up still reaches it. Mutexes it holds stay held. A mutex it waits for stops
+    /// getting its priority. True if the current task must now switch away: it is `t`, or
+    /// taking that priority back left a Ready task above it.
+    ///
+    /// # Safety
+    /// `current` must be a task id, and every mutex in `wants` must still exist.
+    pub unsafe fn suspend(&mut self, t: usize) -> bool {
+        assert!(t != IDLE, "idle can't be suspended");
+        self.prio[t] = 0;
+        let m = self.wants[t];
+        if m.is_null() {
+            return t == self.current;
+        }
+        unsafe {
+            self.give_back(m);
+            t == self.current || self.outranked()
+        }
+    }
+
+    /// Lets a suspended task run again (`vTaskResume`). Nothing for a task that isn't
+    /// suspended: calls don't count. A mutex it was waiting for, freed meanwhile, is now
+    /// its own. True if a task now outranks the current one, which should then switch.
+    ///
+    /// # Safety
+    /// As for `suspend`.
+    pub unsafe fn resume(&mut self, t: usize) -> bool {
+        if !self.suspended(t) || self.base_prio[t] == 0 {
+            return false;
+        }
+        // Its own priority, or that of a task waiting for a mutex it holds.
+        let mut prio = self.base_prio[t];
+        for w in 0..N {
+            let m = self.wants[w];
+            if !m.is_null() && unsafe { *(*m).owner.get() } == t && self.prio[w] > prio {
+                prio = self.prio[w];
+            }
+        }
+        self.prio[t] = prio;
+        let m = self.wants[t];
+        if !m.is_null() {
+            unsafe {
+                if *(*m).owner.get() == NONE {
+                    self.hand_over(&*m, t);
+                } else {
+                    self.lend(&*m, prio);
+                }
+            }
+        }
+        // Before the first switch there is no running task to outrank.
+        self.current < N && unsafe { self.outranked() }
+    }
+
+    /// Stops task `t` for good (`vTaskDelete`): it also leaves whatever it was waiting
+    /// for, and `resume` won't bring it back. As in FreeRTOS, a mutex it holds is never
+    /// released, so delete a task only when it holds none. True if the current task must
+    /// switch away (never to return, if it is `t`).
+    ///
+    /// # Safety
+    /// As for `suspend`.
+    pub unsafe fn delete(&mut self, t: usize) -> bool {
+        let switch = unsafe { self.suspend(t) };
+        unsafe {
+            match self.state[t] {
+                State::Ready => {}
+                State::Sleeping => self.cancel_timeout(t), // off the sleeper list
+                State::Blocked => {
+                    if self.timed[t] {
+                        self.cancel_timeout(t);
+                    }
+                    // Every wait channel is the address of the count the task is in.
+                    *(self.waiting_on[t] as *mut u8) -= 1;
+                    self.waiting_on[t] = null();
+                    self.wants[t] = null();
+                }
+            }
+        }
+        self.state[t] = State::Ready;
+        self.base_prio[t] = 0;
+        switch
     }
 
     /// `lock` for a recursive mutex: if the current task already holds it, counts one more

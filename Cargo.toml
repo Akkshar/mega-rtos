@@ -28,6 +28,9 @@ prims = []
 # Replace the demo with a watched task that stops checking in when told to, to show the task
 # watchdog noticing it and restarting the board.
 watchdog = []
+# Replace the demo with rounds that suspend, resume and delete tasks and check what each
+# one did about it.
+suspend = []
 
 [dependencies]
 panic-halt = "1.0.0"
