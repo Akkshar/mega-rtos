@@ -96,12 +96,13 @@ GATES = {
     # its last scan). 104 us while it scanned again on every wake; 96 us also before the
     # image had six timers (two more to scan) and seven tasks.
     "timer_late_us": 120,
-    # prims: Timer3's compare C interrupt -> the task its give woke running, 72 us now
-    # (the handler, INT6, the switch).
+    # prims: Timer3's compare C interrupt -> the task its give woke running, 76 us now
+    # (the handler, INT6, the switch); 72 us with seven tasks, before the eighth.
     "isr_give_wake_us": 90,
-    # prims: the same for a set that wakes two tasks, to the first of them: 104 us now. The
-    # handler wakes both (an out-of-line scan over the seven tasks, ~30 us more than the
-    # give's); deferring the set to the timer daemon, as FreeRTOS does, made it 160 us.
+    # prims: the same for a set that wakes two tasks, to the first of them: 112 us now
+    # (104 with seven tasks). The handler wakes both (an out-of-line scan over the tasks,
+    # ~30 us more than the give's); deferring the set to the timer daemon, as FreeRTOS
+    # does, made it 160 us, with seven.
     "isr_set_wake_us": 130,
 }
 
@@ -151,6 +152,10 @@ PRIMS_NOTIFY = re.compile(
 PRIMS_EVENTS = re.compile(
     r"prims: events one set woke a then b (yes|no), both got the bits (yes|no), "
     r"cleared on exit (yes|no), (\d+) ms timeout after (\d+) us"
+)
+PRIMS_RECURSIVE = re.compile(
+    r"prims: recursive mutex locked again by its owner (yes|no), waiter lent priority 3 (yes|no), "
+    r"still so after two of three unlocks (yes|no), handed over at the third and freed (yes|no)"
 )
 PRIMS_TIMERS = re.compile(
     r"prims: timers (\d+) runs of 100, late max (\d+) us, stopped (yes|no); "
@@ -501,6 +506,7 @@ def check_prims(lines, gates=GATES):
     happens."""
     notify = [m for m in map(PRIMS_NOTIFY.search, lines) if m]
     events = [m for m in map(PRIMS_EVENTS.search, lines) if m]
+    recursive = [m for m in map(PRIMS_RECURSIVE.search, lines) if m]
     timers = [m for m in map(PRIMS_TIMERS.search, lines) if m]
     edge = [m for m in map(PRIMS_EDGE.search, lines) if m]
     isr = [m for m in map(PRIMS_ISR.search, lines) if m]
@@ -511,7 +517,7 @@ def check_prims(lines, gates=GATES):
     ms = {int(m[5]) for m in notify} | {int(m[4]) for m in events}
     ms = ms.pop() if len(ms) == 1 else None
     metrics = {
-        "rounds": min(len(notify), len(events), len(timers), len(edge), len(isr)),
+        "rounds": min(len(notify), len(events), len(recursive), len(timers), len(edge), len(isr)),
         "notify_wake_us": span(nums(notify, 3)),
         "semaphore_wake_us": span(nums(notify, 4)),
         "timeout_ms": ms,
@@ -550,6 +556,10 @@ def check_prims(lines, gates=GATES):
         "events: one set wakes the all-bits and the any-bit waiter": every(events, 1),
         "events: both get the bits as they were set": every(events, 2),
         "events: clear on exit leaves the group empty": every(events, 3),
+        "recursive mutex: the owner can lock it again": every(recursive, 1),
+        "recursive mutex: a waiter lends its priority": every(recursive, 2),
+        "recursive mutex: held until the last unlock": every(recursive, 3),
+        "recursive mutex: then handed over, and freed by its new owner": every(recursive, 4),
         "timers: exactly 100 runs of the 10 ms timer": metrics["timer_runs"] == [100],
         f"timers: late <= {late} us": bool(timers) and metrics["timer_late_us_max"] <= late,
         "timers: a stopped timer stays stopped": every(timers, 3),

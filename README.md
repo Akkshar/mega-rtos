@@ -25,6 +25,7 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 | Sleep until a deadline | `vTaskDelayUntil()` | `sleep_until()` |
 | Counting semaphore | `xSemaphoreCreateCounting()` | `Semaphore` |
 | Mutex with priority inheritance, also down a chain of owners | `xSemaphoreCreateMutex()` | `Mutex` |
+| [Recursive mutex](#locking-it-again-a-recursive-mutex): its owner may lock it again | `xSemaphoreCreateRecursiveMutex()`, `xSemaphoreTakeRecursive()`, `xSemaphoreGiveRecursive()` | `RecursiveMutex` |
 | Message queue of `Copy` items | `xQueueCreate()` | `Queue<T, C>` |
 | Task notifications, 32 bits per task | `xTaskNotify()`, `xTaskNotifyWait()` | `notify()`, `notify_wait()` |
 | Event groups: wait for any or all of a set of bits | `xEventGroupWaitBits()` | `EventGroup` |
@@ -54,7 +55,7 @@ size is the current build's. The board is a clone whose ceramic resonator runs t
 | Queue send + receive of a 2-byte item | 90 cycles |
 | Task notifying itself + taking the bit | 100 cycles |
 | Notify → the higher-priority task it wakes running | 52 µs |
-| Give from an interrupt → the task it wakes running | 72 µs |
+| Give from an interrupt → the task it wakes running | 72 µs with 7 tasks in the image; 76 µs with 8 ([why](#locking-it-again-a-recursive-mutex)) |
 | Priority inversion: a high-priority task waits for a lock a low one holds, while a medium one runs | 22 676 µs with a semaphore, **2 184 µs** with the mutex |
 | Software timer: callback after the tick it expires on | 96 µs at most |
 | Demo with six tasks: CPU busy, tick interrupts | 1.22 %; 18 per second instead of 1 000 (tickless) |
@@ -62,14 +63,14 @@ size is the current build's. The board is a clone whose ceramic resonator runs t
 
 ## How it's tested
 
-- **Unit tests** (75) of the scheduler's logic, which lives in its own crate without any hardware
+- **Unit tests** (80) of the scheduler's logic, which lives in its own crate without any hardware
   code and runs on the PC: [the kernel crate](#the-kernel-crate).
 - **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
   crate the way the firmware does, and after every step its whole state is compared with a small
-  reference model. CI runs 400 seeds; 100 000 more found no bug. Of 80 bugs planted in the kernel crate
-  on purpose, the unit tests catch all 80 and the model tests 78 ([details](#model-based-random-tests)).
+  reference model. CI runs 400 seeds; 100 000 more found no bug. Of 85 bugs planted in the kernel crate
+  on purpose, the unit tests catch all 85 and the model tests 81 ([details](#model-based-random-tests)).
 - **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds six firmware
-  images, flashes each one and makes 77 checks of what it prints. Each number has a gate a little
+  images, flashes each one and makes 81 checks of what it prints. Each number has a gate a little
   above what the board measures now, so a change that makes it a few percent slower fails the run.
 - **Logic analyser**: `tools/la.py` turns a sigrok capture into tick jitter, interrupt latency, a task
   timeline and switch times ([measuring](#measuring-m6-and-testing-m7)).
@@ -310,7 +311,7 @@ Each milestone ends with a number you measured, not just "it works".
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
   | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 148 µs, 26, 68 µs |
-  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 72 µs, 104 µs |
+  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 4 for the [recursive mutex](#locking-it-again-a-recursive-mutex), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 76 µs, 112 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -741,6 +742,44 @@ and that `low` reports running at priority 3 under the mutex and 1 under the sem
 `la.py analyze --inversion` gives the analyser's view of every round. CI builds the inversion
 firmware on every push, and `hil.yml` runs it on the board before the demo.
 
+### Locking it again: a recursive mutex
+
+A function that takes a lock can't be called by one that already holds it: with `Mutex` the second
+`lock` would wait for itself forever, so the kernel panics. `RecursiveMutex` lets the owner lock
+again, and releases the lock only after as many `unlock`s.
+
+It is a `Mutex` and a one-byte count of the locks **beyond the first**:
+
+- `lock()` by the owner only adds to the count. By anyone else it is `Mutex::lock()`, and waiting,
+  lending priority and timeouts are the mutex's.
+- `unlock()` takes one off the count. When the count is already 0 it is `Mutex::unlock()`, which
+  hands the lock to the highest-priority waiter and drops the borrowed priority. That also catches a
+  task that doesn't hold it.
+
+Counting only the extra locks means the count is 0 whenever the lock changes hands, so the new owner
+starts with one lock and the handover needs no new code. It goes up to 256 locks deep; the next one
+panics. It is separate from `Mutex`, as FreeRTOS gives it its own calls, so that `Mutex` keeps
+treating a second lock as the bug it usually is. The images that don't use it are byte-identical to
+before.
+
+**Tests.** Five unit tests, and the [model test](#model-based-random-tests) now makes each of its
+mutexes recursive in half the runs. On the board, the `prims` image has a new task `e` (priority 3).
+`driver` (priority 1) locks three deep, the third time with `lock_timeout(0)`, and tells `e` to lock
+it: `e` preempts, waits, and lends its priority. Two `unlock`s must change nothing; the third must
+hand the lock to `e`, which runs before that `unlock` returns. Two images with a bug planted in the
+kernel showed that the checks can fail:
+
+- A relock counted twice: `handed over at the third and freed no`.
+- Released one `unlock` early: the board printed its banner and nothing else, failing 28 of the 31
+  checks. The third `unlock` is then by a task that no longer holds the lock, which the kernel
+  panics on.
+
+**What the eighth task cost.** With `e` in the `prims` image, the wakes that look through every
+task for who is waiting got slower: a semaphore give gets its waiter running in 56–60 µs (52–56
+before), a give from an interrupt in 76 µs (72), and a set that wakes two tasks in 112 and 160 µs
+(104 and 152). A notification goes straight to its task and still takes 52 µs. The numbers are the
+same with the new round's call taken out, so it is the extra task that costs, not the mutex.
+
 ## The bench reset bug
 
 From the priority-inheritance commit on, the `bench` build restarted after almost every report:
@@ -804,7 +843,7 @@ The scheduler's decisions are plain code over plain data: which task runs next, 
 wait channels, semaphore counts, and mutex ownership with priority inheritance. They now live in
 their own crate, `kernel/` (`mega-rtos-kernel`, `no_std`), as a `Sched<N>`. `src/sched.rs` keeps
 one in a static and does the mechanism: critical sections, stacks, registers, the tick, switching.
-Nothing in `kernel/` touches the hardware, so it builds for the PC too, and its 20 unit tests run
+Nothing in `kernel/` touches the hardware, so it builds for the PC too, and its unit tests run
 there in milliseconds:
 
 - `pick`: the highest Ready priority wins, idle when nothing else is Ready, equal priorities take
@@ -1601,21 +1640,23 @@ waiter in the tick its deadline comes. `kernel/tests/model.rs` generates sequenc
 random and checks the kernel against a small reference model after every step.
 
 **The harness** drives `Sched` the way `src/sched.rs` does. Idle and five tasks (priorities 1 to 4,
-drawn for each run, so equal priorities are common) share two semaphores, three mutexes, a two-item
-queue and an event group. Each step is one of three things:
+drawn for each run, so equal priorities are common) share two semaphores, three mutexes (each
+recursive in half the runs), a two-item queue and an event group. Each step is one of three things:
 
 - **The running task makes a call.** It can sleep, take, give, lock, unlock, send, receive, notify,
   wait for notification bits, set, wait for or clear event bits, or yield. Half the blocking calls
   have a deadline: 0 to 5 ticks ahead, or up to 15 for a mutex. Tasks hold mutexes for a while
-  (each call unlocks one with a chance of 15 %), so waits for mutexes pile up into chains. A task
-  that blocked makes its call again when it next runs, as the firmware's wrappers loop.
+  (each call unlocks one with a chance of 15 %), so waits for mutexes pile up into chains. It may
+  lock a recursive one it holds again. A task that blocked makes its call again when it next runs,
+  as the firmware's wrappers loop.
 - **A tick.** `wake_due` runs when `next_wake` has come, and the 5-tick time slice applies.
 - **An interrupt.** A give, send, notify or set from an interrupt.
 
 Whenever a call says to switch, or the task blocked, the harness picks the next task.
 
 **The model** keeps the same facts in the plainest form: each task's state and what it waits for,
-semaphore counts, mutex owners, the queue as a `VecDeque`, and the event and notification bits. The
+semaphore counts, mutex owners and lock depths, the queue as a `VecDeque`, and the event and
+notification bits. The
 kernel caches some facts: waiter counts, the sorted sleeper list and inherited priorities. The model
 recomputes these every time.
 
@@ -1631,7 +1672,7 @@ unlock. The model shares none of that code or its shortcuts.
   interrupted) one", so a missed switch and a needless one both fail.
 - **Nothing is lost or woken twice.** These all match the model:
   - each task's state, wait channel, deadline and wait mask;
-  - each count, owner and waiter count;
+  - each count, owner, lock depth and waiter count;
   - the queue's items, in order, each received once;
   - the event and notification bits;
   - every value a call returns.
@@ -1662,26 +1703,28 @@ unlock. The model shares none of that code or its shortcuts.
 The test also counts how often it reaches the interesting cases, and fails if any count falls below
 a floor. That way a change to the harness can't quietly stop testing them. The 400 runs reach:
 
-- 11 686 blocked calls, at least 951 of each kind;
-- 3 735 waits ended by their deadline, 1 256 of them waits for a mutex;
-- 1 815 handovers;
-- a lent priority on 41 917 steps, and one lent down a chain on 19 956;
-- 7 925 switch flags;
-- 2 563 items dropped by a send from an interrupt into a full queue.
+- 10 834 blocked calls, at least 909 of each kind;
+- 3 764 waits ended by their deadline, 1 302 of them waits for a mutex;
+- 1 125 handovers;
+- a lent priority on 48 484 steps, and one lent down a chain on 26 110;
+- 7 462 switch flags;
+- 2 584 items dropped by a send from an interrupt into a full queue;
+- 3 825 locks of a recursive mutex by the task already holding it.
 
 **What it found in the kernel.** Nothing. Further runs all matched the model at every step:
 
 - 100 000 more seeds of 400 steps;
 - 2 000 seeds of 20 000 steps.
 
-Both were run with the first version of the harness (see below) and again with the final one, 160
-million steps in all.
+Both were run with the first version of the harness (see below), again with the finished one, and
+once more after it learned recursive mutexes: 240 million steps in all.
 
 **Does it notice a broken kernel?** Earlier milestones left 52 deliberate mutations: small,
 plausible bugs in notifications, event groups, timers and the calls from an interrupt. For this test
 26 more break the core: `pick`'s turn-taking, the sleeper list's order across the wrap, `wake_due`
 and `time_out_due`, lending and giving back priorities down a chain, the handover on unlock, the
-queue's wrap, and which tasks a send or receive wakes. Each was applied on its own, and the unit
+queue's wrap, and which tasks a send or receive wakes. The watchdog and the recursive
+mutex added theirs later. Each was applied on its own, and the unit
 tests and the model test (400 seeds) run against it:
 
 | Mutations of | Count | Unit tests | Model test |
@@ -1692,9 +1735,12 @@ tests and the model test (400 seeds) run against it:
 | calls from an interrupt | 12 | 12 | 11 |
 | the core (new) | 26 | 26 (24 before this test) | 26 |
 | the task watchdog (2026-12-13) | 2 | 2 | 2 (its own model test) |
+| the recursive mutex (2026-12-13) | 5 | 5 | 3 |
 
-The two the model test misses only change what an interrupt does before the scheduler starts (the
-boot context's priority), which the harness never reaches; unit tests cover both.
+The model test misses four, which the unit tests cover. Two only change what an interrupt does
+before the scheduler starts (the boot context's priority), which the harness never reaches. The other
+two let a task unlock a recursive mutex it doesn't hold, and allow one lock too few: the harness
+makes no illegal call and never gets 256 deep.
 
 The first run of the mutations showed three gaps, all now closed:
 
@@ -1707,7 +1753,7 @@ The first run of the mutations showed three gaps, all now closed:
   mutex) and a timeout of another waiter on the same mutex. In the first harness, with priorities
   1 to 3, all waits 0 to 5 ticks and each call unlocking a held mutex with a chance of 30 %, about
   1.5 seeds in 1 000 reached that; none of the 400 in CI did. With priorities 1 to 4, more locking,
-  longer holds and mutex deadlines up to 15 ticks, the first failing seed is 37, and every block of
+  longer holds and mutex deadlines up to 15 ticks, the first failing seed was 37, and every block of
   1 000 seeds tried (ten) had one. New unit test:
   `a_timeout_keeps_what_a_waiter_lends_for_its_own_waiters`.
 - **A give from an interrupt that always reports waiters.** The harness ignored the value, so this

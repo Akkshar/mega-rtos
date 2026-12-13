@@ -652,6 +652,57 @@ impl<const N: usize> Sched<N> {
         next_prio > keep
     }
 
+    /// `lock` for a recursive mutex: if the current task already holds it, counts one more
+    /// lock (false: done), else as `lock`.
+    ///
+    /// # Safety
+    /// As for `lock`.
+    #[inline(always)]
+    pub unsafe fn lock_recursive(&mut self, r: &RecursiveMutex) -> bool {
+        unsafe {
+            if self.holds(&r.mutex) {
+                r.count_another();
+                return false;
+            }
+            self.lock(&r.mutex)
+        }
+    }
+
+    /// `lock_until` for a recursive mutex. A task that already holds it gets one more lock
+    /// at once, whatever the deadline says: there is nobody to wait for.
+    ///
+    /// # Safety
+    /// As for `lock`.
+    #[inline(always)]
+    pub unsafe fn lock_recursive_until(&mut self, r: &RecursiveMutex, deadline: u32, now: u32) -> Timed<()> {
+        unsafe {
+            if self.holds(&r.mutex) {
+                r.count_another();
+                return Timed::Done(());
+            }
+            self.lock_until(&r.mutex, deadline, now)
+        }
+    }
+
+    /// Takes back one lock. The mutex is released, as by `unlock`, only when the current
+    /// task has unlocked it as often as it locked it; until then nobody else can get it,
+    /// and any priority it has been lent stays. True if the caller should now switch.
+    ///
+    /// # Safety
+    /// As for `unlock`.
+    #[inline(always)]
+    pub unsafe fn unlock_recursive(&mut self, r: &RecursiveMutex) -> bool {
+        unsafe {
+            let again = r.again.get();
+            if *again > 0 && self.holds(&r.mutex) {
+                *again -= 1;
+                return false;
+            }
+            // Also catches a task that doesn't hold it: `unlock` checks the owner.
+            self.unlock(&r.mutex)
+        }
+    }
+
     /// The current task puts `item` at the back of `q`. `Some(switch)` once it is in,
     /// with `switch` true if that woke a receiver that outranks the current task, which
     /// should then switch to it. `None` if `q` is full: the task is now blocked until a
@@ -1263,6 +1314,58 @@ impl Mutex {
 }
 
 impl Default for Mutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A [`Mutex`] its owner may lock again (FreeRTOS's recursive mutex), so a function that
+/// takes a lock can be called by one that already holds it. It is released when it has
+/// been unlocked as often as it was locked. Priority inheritance and handover are the
+/// mutex's own ([`Sched::lock_recursive`], [`Sched::unlock_recursive`]).
+pub struct RecursiveMutex {
+    mutex: Mutex,
+    /// The owner's locks beyond the first: 0 while the mutex is free or locked once. So a
+    /// handover (only from 0) and a timeout have nothing to do here.
+    again: UnsafeCell<u8>,
+}
+
+// SAFETY: as for `Mutex`.
+unsafe impl Sync for RecursiveMutex {}
+
+impl RecursiveMutex {
+    pub const fn new() -> Self {
+        RecursiveMutex { mutex: Mutex::new(), again: UnsafeCell::new(0) }
+    }
+
+    /// The lock underneath: for its owner, waiter count and wait channel. Locking or
+    /// unlocking it directly would bypass the count.
+    pub fn mutex(&self) -> &Mutex {
+        &self.mutex
+    }
+
+    /// How many unlocks release it: 0 if free.
+    ///
+    /// # Safety
+    /// Nothing else may touch the mutex meanwhile.
+    pub unsafe fn depth(&self) -> u16 {
+        unsafe { if self.mutex.owner() == NONE { 0 } else { 1 + *self.again.get() as u16 } }
+    }
+
+    /// The owner locks it once more.
+    ///
+    /// # Safety
+    /// Only the owner may call it, and nothing else may touch the mutex meanwhile.
+    unsafe fn count_another(&self) {
+        unsafe {
+            let again = self.again.get();
+            assert!(*again < u8::MAX, "a recursive mutex locked too many times");
+            *again += 1;
+        }
+    }
+}
+
+impl Default for RecursiveMutex {
     fn default() -> Self {
         Self::new()
     }

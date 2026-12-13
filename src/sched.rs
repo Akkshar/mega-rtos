@@ -108,7 +108,7 @@ pub type Stack = [u8; STACK_SIZE];
 
 /// The demo runs six tasks; the `bench` build runs idle plus a ping-pong pair, the
 /// `inversion` build idle plus low, medium and high, the `prims` build idle plus driver,
-/// four waiters and the timer daemon, the `overflow` build idle plus the task that
+/// five waiters and the timer daemon, the `overflow` build idle plus the task that
 /// overruns its stack, and the `watchdog` build idle plus a watched worker and the task
 /// that tells it to stop checking in.
 pub const TASKS: usize = if cfg!(feature = "bench") {
@@ -116,7 +116,7 @@ pub const TASKS: usize = if cfg!(feature = "bench") {
 } else if cfg!(feature = "inversion") {
     4
 } else if cfg!(feature = "prims") {
-    7
+    8
 } else if cfg!(feature = "overflow") {
     2
 } else if cfg!(feature = "watchdog") {
@@ -821,6 +821,67 @@ impl Mutex {
                         // Only two things wake a mutex waiter: `unlock` handing it the
                         // lock, or the deadline. After the deadline, one last try.
                         if k().holds(&self.0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// A [`Mutex`] that the task holding it may lock again: a function that takes a lock can
+/// then be called by one that already has it. It is released by as many `unlock`s as it
+/// was locked with, and only then does a waiter get it. Priority inheritance is the
+/// `Mutex`'s: a waiter lends its priority until that last `unlock`. FreeRTOS's
+/// `xSemaphoreCreateRecursiveMutex`, `xSemaphoreTakeRecursive` and
+/// `xSemaphoreGiveRecursive`.
+///
+/// Use a `Mutex` where nesting isn't needed: there, locking it twice is a bug, and the
+/// kernel says so.
+#[cfg_attr(not(feature = "prims"), allow(dead_code))]
+pub struct RecursiveMutex(kernel::RecursiveMutex);
+
+#[cfg_attr(not(feature = "prims"), allow(dead_code))]
+impl RecursiveMutex {
+    pub const fn new() -> Self {
+        RecursiveMutex(kernel::RecursiveMutex::new())
+    }
+
+    pub fn lock(&self) {
+        interrupt::free(|_| unsafe {
+            // SAFETY: as in `Mutex::lock`.
+            if k().lock_recursive(&self.0) {
+                // `unlock` makes us the owner and clears our wait before it wakes us.
+                block_on(self.0.mutex().chan());
+            }
+        });
+    }
+
+    /// Takes back one `lock`. The last one releases it.
+    pub fn unlock(&self) {
+        interrupt::free(|_| unsafe {
+            // SAFETY: as in `Mutex::lock`.
+            if k().unlock_recursive(&self.0) {
+                yield_now();
+            }
+        });
+    }
+
+    /// `lock`, giving up after `ms` milliseconds: true if it got the lock. The owner gets
+    /// it at once. See `Mutex::lock_timeout`.
+    pub fn lock_timeout(&self, ms: u32) -> bool {
+        interrupt::free(|_| unsafe {
+            let deadline = deadline(ms);
+            loop {
+                // SAFETY: as in `Mutex::lock`.
+                match k().lock_recursive_until(&self.0, deadline, tick::now()) {
+                    Timed::Done(()) => return true,
+                    Timed::TimedOut => return false,
+                    Timed::Waiting => {
+                        yield_now();
+                        // Only `unlock` handing it over or the deadline wakes us.
+                        if k().holds(self.0.mutex()) {
                             return true;
                         }
                     }

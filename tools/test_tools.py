@@ -40,14 +40,16 @@ bench: yield round trip min 609 avg 621 max 899 cycles over 1000 rounds (timer r
 # A real run from 2026-12-10 (with the calls from an interrupt, stop round first), its
 # first two rounds.
 PRIMS_LOG = """\
-mega-rtos prims: 7 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
+mega-rtos prims: 8 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 56 us), 20 ms timeout after 19792 us
 prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19748 us
+prims: recursive mutex locked again by its owner yes, waiter lent priority 3 yes, still so after two of three unlocks yes, handed over at the third and freed yes
 prims: timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; earlier start woke the daemon yes after 15052 us
 prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
 prims: from an interrupt, now() 3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times
 prims: notify switched at once yes, other bit kept yes, wake 52 us (semaphore 52 us), 20 ms timeout after 19796 us
 prims: events one set woke a then b yes, both got the bits yes, cleared on exit yes, 20 ms timeout after 19748 us
+prims: recursive mutex locked again by its owner yes, waiter lent priority 3 yes, still so after two of three unlocks yes, handed over at the third and freed yes
 prims: timers 100 runs of 100, late max 104 us, stopped yes; one-shot once yes after 50052 us; earlier start woke the daemon yes after 15052 us
 prims: edge wakes 124 of 124 in a 20 ms stretch, now() off after 0, by up to 0 ticks; boundary passed mid-cut 7 times
 prims: from an interrupt, now() 3 / 7 / 7 / 5 ticks stale: give woke c yes after 72 us; set woke c then d yes after 104 / 152 us, both got the bit yes, cleared yes; a 5 ms timer started ran yes after 4600 us; a stopped one ran 0 times
@@ -400,7 +402,7 @@ class TestHilParsers(unittest.TestCase):
         self.assertEqual(metrics["isr_set_second_wake_us"], [152, 152])
         self.assertEqual(metrics["isr_timer_after_us"], [4600, 4600])
         self.assertEqual(metrics["isr_stopped_timer_runs"], 0)
-        self.assertEqual(len(checks), 27)
+        self.assertEqual(len(checks), 31)
         self.assertTrue(all(checks.values()), checks)
 
     def test_prims_broken_builds(self):
@@ -416,6 +418,10 @@ class TestHilParsers(unittest.TestCase):
              ["timeouts: notify and event waits give up after ms - 1 to ms"]),
             # a woken waiter read the group after `a`'s clear-on-exit instead of what was set
             ("both got the bits yes", "both got the bits no", ["events: both get the bits as they were set"]),
+            # a relock counted twice: the third unlock didn't release it. (In later rounds
+            # `driver`, still holding it at priority 3, also broke notify's and events' checks.)
+            ("handed over at the third and freed yes", "handed over at the third and freed no",
+             ["recursive mutex: then handed over, and freed by its new owner"]),
             # an auto-reload period a tick long
             ("timers 100 runs of 100, late max 104 us", "timers 91 runs of 100, late max 90096 us",
              ["timers: exactly 100 runs of the 10 ms timer", "timers: late <= 120 us"]),
@@ -468,14 +474,19 @@ class TestHilParsers(unittest.TestCase):
             self.assertEqual(sorted(k for k, v in checks.items() if not v), sorted(names), broken)
         # Three builds printed only the banner: each left EV_B set with nobody to clear it,
         # so `b`, waiting for any of it, looped above `driver` (notify_wait clearing every
-        # bit, set waking only its first waiter, settle ignoring clear-on-exit).
+        # bit, set waking only its first waiter, settle ignoring clear-on-exit). So did a
+        # recursive mutex released one unlock early: the third unlock is then by a task that
+        # doesn't hold it, which the kernel panics on.
         _, checks = hil.check_prims(PRIMS_LOG.splitlines()[:1])
         failed = [k for k, v in checks.items() if not v]
-        self.assertEqual(len(failed), 24, failed)
+        self.assertEqual(len(failed), 28, failed)
         # The checks those three were meant for, one at a time.
         for yes, no in (("other bit kept yes", "other bit kept no"),
                         ("woke a then b yes", "woke a then b no"),
-                        ("cleared on exit yes", "cleared on exit no")):
+                        ("cleared on exit yes", "cleared on exit no"),
+                        ("locked again by its owner yes", "locked again by its owner no"),
+                        ("waiter lent priority 3 yes", "waiter lent priority 3 no"),
+                        ("two of three unlocks yes", "two of three unlocks no")):
             _, checks = hil.check_prims(PRIMS_LOG.replace(yes, no).splitlines())
             self.assertEqual(sum(not v for v in checks.values()), 1, no)
 

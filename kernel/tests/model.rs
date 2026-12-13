@@ -29,8 +29,8 @@
 //! seed, and `MODEL_SEED_BASE` / `MODEL_SEEDS` / `MODEL_STEPS` choose other runs to explore.
 
 use kernel::{
-    event, passed, Due, EventGroup, Mutex, Queue, Sched, Semaphore, State, Timed, Timers, Watch, IDLE,
-    NONE,
+    event, passed, Due, EventGroup, Mutex, Queue, RecursiveMutex, Sched, Semaphore, State, Timed,
+    Timers, Watch, IDLE, NONE,
 };
 use std::collections::VecDeque;
 use std::ptr::null;
@@ -104,6 +104,8 @@ struct Model {
     task: [Task; N],
     sem: [u8; SEMS],
     owner: [Option<usize>; MUTEXES],
+    /// The owner's locks of a recursive mutex beyond the first.
+    again: [u8; MUTEXES],
     queue: VecDeque<u16>,
     bits: u32,
     /// The bits a `set_bits` woke the task with, until its `wait_bits` returns them.
@@ -201,13 +203,18 @@ struct Seen {
     switches: u32,
     /// Queue items dropped by `send_from_isr` (full).
     dropped: u32,
+    /// Locks and unlocks of a recursive mutex by the task already holding it.
+    relocks: u32,
 }
 
 struct World {
     seen: Seen,
     s: Sched<N>,
     sems: [Semaphore; SEMS],
-    mutexes: [Mutex; MUTEXES],
+    mutexes: [RecursiveMutex; MUTEXES],
+    /// Which of the mutexes this run uses through the recursive calls. The others are used
+    /// through the plain ones, on the `Mutex` inside.
+    recursive: [bool; MUTEXES],
     q: Queue<u16, QCAP>,
     g: EventGroup,
     m: Model,
@@ -254,17 +261,20 @@ impl World {
             task: [Task::Ready; N],
             sem: [unsafe { sems[0].count() }, 0],
             owner: [None; MUTEXES],
+            again: [0; MUTEXES],
             queue: VecDeque::new(),
             bits: 0,
             got: [None; N],
             notified: [0; N],
         };
+        let recursive = [(); MUTEXES].map(|_| rng.chance(50));
         // Boxed before any address is taken: wait channels and `wants` point into it.
         let mut w = Box::new(World {
             seen: Seen::default(),
             s,
             sems,
-            mutexes: [Mutex::new(), Mutex::new(), Mutex::new()],
+            mutexes: [RecursiveMutex::new(), RecursiveMutex::new(), RecursiveMutex::new()],
+            recursive,
             q: Queue::new(),
             g: EventGroup::new(),
             m,
@@ -441,13 +451,13 @@ impl World {
             Doing::Nothing | Doing::Sleep => self.start_something(),
             Doing::Lock(i, None) => {
                 // The firmware's `lock` returns at once: `unlock` handed the mutex over.
-                assert!(unsafe { self.s.holds(&self.mutexes[i]) }, "t{me} woke from lock without m{i}");
+                assert!(unsafe { self.s.holds(self.mutexes[i].mutex()) }, "t{me} woke from lock without m{i}");
                 assert_eq!(self.m.owner[i], Some(me));
                 self.doing[me] = Doing::Nothing;
                 self.start_something();
             }
             Doing::Lock(i, Some(d)) => {
-                if unsafe { self.s.holds(&self.mutexes[i]) } {
+                if unsafe { self.s.holds(self.mutexes[i].mutex()) } {
                     assert_eq!(self.m.owner[i], Some(me));
                     self.doing[me] = Doing::Nothing;
                     self.start_something();
@@ -467,7 +477,9 @@ impl World {
         let me = self.me();
         let held: Vec<usize> = (0..MUTEXES).filter(|&i| self.m.owner[i] == Some(me)).collect();
         // Lock order: only mutexes above every one held, so the runs never deadlock.
-        let lockable: Vec<usize> = (held.last().map_or(0, |&h| h + 1)..MUTEXES).collect();
+        // A held recursive mutex can be locked again: that never waits.
+        let above = held.last().map_or(0, |&h| h + 1)..MUTEXES;
+        let lockable: Vec<usize> = above.chain(held.iter().copied().filter(|&i| self.recursive[i])).collect();
         if !held.is_empty() && self.rng.chance(15) {
             let i = held[self.rng.below(held.len() as u64) as usize];
             return self.unlock(i);
@@ -589,28 +601,47 @@ impl World {
     fn lock(&mut self, i: usize, d: Option<u32>) {
         let me = self.me();
         let free = self.m.owner[i].is_none();
+        let again = self.m.owner[i] == Some(me);
+        let recursive = self.recursive[i];
+        assert!(recursive || !again, "the harness relocked a plain mutex");
         let got = match d {
             None => {
-                let wait = unsafe { self.s.lock(&self.mutexes[i]) };
+                let wait = unsafe {
+                    if recursive {
+                        self.s.lock_recursive(&self.mutexes[i])
+                    } else {
+                        self.s.lock(self.mutexes[i].mutex())
+                    }
+                };
                 self.note(format!("lock m{i} -> wait {wait}"));
-                assert_eq!(wait, !free, "lock: waits exactly when another task holds it");
+                assert_eq!(wait, !free && !again, "lock: waits exactly when another task holds it");
                 if wait {
-                    unsafe { self.s.block(self.mutexes[i].chan()) }; // the firmware's block_on
+                    unsafe { self.s.block(self.mutexes[i].mutex().chan()) }; // the firmware's block_on
                     Timed::Waiting
                 } else {
                     Timed::Done(())
                 }
             }
             Some(d) => {
-                let r = unsafe { self.s.lock_until(&self.mutexes[i], d, self.now) };
+                let r = unsafe {
+                    if recursive {
+                        self.s.lock_recursive_until(&self.mutexes[i], d, self.now)
+                    } else {
+                        self.s.lock_until(self.mutexes[i].mutex(), d, self.now)
+                    }
+                };
                 self.note(format!("lock m{i} until {d} -> {r:?}"));
-                let want = if free { Timed::Done(()) } else if passed(self.now, d) { Timed::TimedOut } else { Timed::Waiting };
+                let want = if free || again { Timed::Done(()) } else if passed(self.now, d) { Timed::TimedOut } else { Timed::Waiting };
                 assert_eq!(r, want, "lock_until");
                 r
             }
         };
         match got {
             Timed::Done(()) => {
+                if again {
+                    self.m.again[i] += 1;
+                    self.seen.relocks += 1;
+                }
                 self.m.owner[i] = Some(me);
                 self.doing[me] = Doing::Nothing;
             }
@@ -624,15 +655,28 @@ impl World {
     }
 
     fn unlock(&mut self, i: usize) {
-        // Straight to the highest-priority waiter, the lowest id among equals.
-        let p = self.m.prio();
-        let next = self.m.waiting(Wait::Mutex(i)).into_iter().max_by_key(|&t| (p[t], std::cmp::Reverse(t)));
-        self.m.owner[i] = next;
-        if let Some(n) = next {
-            self.m.task[n] = Task::Ready;
-            self.seen.handovers += 1;
+        // Straight to the highest-priority waiter, the lowest id among equals; unless the
+        // owner has locked it more than once, which just takes one lock back.
+        let mut next = None;
+        if self.m.again[i] > 0 {
+            self.m.again[i] -= 1;
+            self.seen.relocks += 1;
+        } else {
+            let p = self.m.prio();
+            next = self.m.waiting(Wait::Mutex(i)).into_iter().max_by_key(|&t| (p[t], std::cmp::Reverse(t)));
+            self.m.owner[i] = next;
+            if let Some(n) = next {
+                self.m.task[n] = Task::Ready;
+                self.seen.handovers += 1;
+            }
         }
-        let flag = unsafe { self.s.unlock(&self.mutexes[i]) };
+        let flag = unsafe {
+            if self.recursive[i] {
+                self.s.unlock_recursive(&self.mutexes[i])
+            } else {
+                self.s.unlock(self.mutexes[i].mutex())
+            }
+        };
         self.note(format!("unlock m{i} -> {flag} (to {next:?})"));
         self.switch_if("unlock", flag);
     }
@@ -840,7 +884,7 @@ impl World {
     fn chan(&self, t: usize, w: Wait) -> *const () {
         match w {
             Wait::Sem(i) => self.sems[i].chan(),
-            Wait::Mutex(i) => self.mutexes[i].chan(),
+            Wait::Mutex(i) => self.mutexes[i].mutex().chan(),
             Wait::Recv => self.q.not_empty(),
             Wait::Send => self.q.not_full(),
             Wait::Notify(_) => self.s.notify_chan(t),
@@ -884,7 +928,7 @@ impl World {
             assert_eq!(s.prio[t], p[t], "{}: priority (own {}, inherited from waiters)", ctx(), m.base[t]);
             assert_eq!(s.base_prio[t], m.base[t], "{}: own priority", ctx());
             let wants = match m.task[t] {
-                Task::Blocked(Wait::Mutex(i), _) => &self.mutexes[i] as *const Mutex,
+                Task::Blocked(Wait::Mutex(i), _) => self.mutexes[i].mutex() as *const Mutex,
                 _ => null(),
             };
             assert_eq!(s.wants[t], wants, "{}: the mutex it wants", ctx());
@@ -898,8 +942,11 @@ impl World {
                 assert_eq!(self.sems[i].waiters(), self.count(|w| w == Wait::Sem(i)), "s{i}: waiters");
             }
             for i in 0..MUTEXES {
-                assert_eq!(self.mutexes[i].owner(), m.owner[i].unwrap_or(NONE), "m{i}: owner");
-                assert_eq!(self.mutexes[i].waiters(), self.count(|w| w == Wait::Mutex(i)), "m{i}: waiters");
+                let mutex = self.mutexes[i].mutex();
+                assert_eq!(mutex.owner(), m.owner[i].unwrap_or(NONE), "m{i}: owner");
+                assert_eq!(mutex.waiters(), self.count(|w| w == Wait::Mutex(i)), "m{i}: waiters");
+                let depth = m.owner[i].map_or(0, |_| 1 + m.again[i] as u16);
+                assert_eq!(self.mutexes[i].depth(), depth, "m{i}: depth");
             }
             assert_eq!(self.q.len() as usize, m.queue.len(), "queue: length");
             let qw = (self.count(|w| w == Wait::Recv), self.count(|w| w == Wait::Send));
@@ -988,12 +1035,13 @@ fn random_runs_match_the_model() {
         all.chains += s.chains;
         all.switches += s.switches;
         all.dropped += s.dropped;
+        all.relocks += s.relocks;
     }
     println!("{all:?}");
     // The full run must reach every case; a single replayed seed needn't.
     if seeds().count() >= 100 {
         assert!(all.blocked.iter().all(|&b| b >= 100), "too few blocked calls of some kind: {all:?}");
-        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped];
+        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped, all.relocks];
         assert!(floors.iter().all(|&n| n >= 50), "a case is barely reached: {all:?}");
     }
 }

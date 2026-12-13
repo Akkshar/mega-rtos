@@ -374,6 +374,99 @@ fn unlocking_someone_elses_mutex_is_caught() {
     unlock(&mut s, 2, &m);
 }
 
+// --- recursive mutexes ----------------------------------------------------------------
+
+/// `lock_recursive` the way the firmware does it: true if it got the lock at once.
+fn lock_r(s: &mut Sched<6>, id: usize, r: &RecursiveMutex) -> bool {
+    run(s, id);
+    let wait = unsafe { s.lock_recursive(r) };
+    if wait {
+        unsafe { s.block(r.mutex().chan()) };
+    }
+    !wait
+}
+
+fn unlock_r(s: &mut Sched<6>, id: usize, r: &RecursiveMutex) -> bool {
+    run(s, id);
+    unsafe { s.unlock_recursive(r) }
+}
+
+fn owner_and_depth(r: &RecursiveMutex) -> (usize, u16) {
+    unsafe { (r.mutex().owner(), r.depth()) }
+}
+
+#[test]
+fn a_recursive_mutex_is_released_by_the_last_unlock() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let r = RecursiveMutex::new();
+    for _ in 0..3 {
+        assert!(lock_r(&mut s, 1, &r), "the owner gets it again at once");
+    }
+    assert_eq!(owner_and_depth(&r), (1, 3));
+    assert!(!lock_r(&mut s, 2, &r), "another task waits");
+    assert_eq!(s.prio[1], 3);
+    // Two of the three unlocks: still held, the waiter still waiting and still lending.
+    for depth in [2, 1] {
+        assert!(!unlock_r(&mut s, 1, &r), "no switch: it is still held");
+        assert_eq!((owner_and_depth(&r), s.prio[1], s.state[2]), ((1, depth), 3, State::Blocked));
+    }
+    assert!(unlock_r(&mut s, 1, &r), "the last one hands it over, and 2 outranks 1");
+    assert_eq!((owner_and_depth(&r), s.prio[1], s.state[2]), ((2, 1), 1, State::Ready));
+    // The new owner starts at one lock, not the old owner's count.
+    assert!(!unlock_r(&mut s, 2, &r));
+    assert_eq!(owner_and_depth(&r), (NONE, 0));
+}
+
+#[test]
+fn an_owner_never_times_out_on_its_recursive_mutex() {
+    let mut s = sched([1, 3, 1, 1, 1]);
+    let r = RecursiveMutex::new();
+    run(&mut s, 1);
+    assert_eq!(unsafe { s.lock_recursive_until(&r, 5, 5) }, Timed::Done(()));
+    assert_eq!(unsafe { s.lock_recursive_until(&r, 5, 5) }, Timed::Done(()), "already mine");
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.lock_recursive_until(&r, 5, 5) }, Timed::TimedOut);
+    assert_eq!(unsafe { s.lock_recursive_until(&r, 9, 5) }, Timed::Waiting);
+    assert_eq!((owner_and_depth(&r), s.prio[1]), ((1, 2), 3));
+    // Its deadline comes: the lent priority goes back, the count stays as it was.
+    assert!(tick(&mut s, 1, 9));
+    assert_eq!((owner_and_depth(&r), s.prio[1], s.state[2]), ((1, 2), 1, State::Ready));
+}
+
+#[test]
+fn a_recursive_mutex_counts_up_to_256_locks() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let r = RecursiveMutex::new();
+    for _ in 0..256 {
+        assert!(lock_r(&mut s, 1, &r));
+    }
+    assert_eq!(owner_and_depth(&r), (1, 256));
+    for _ in 0..256 {
+        unlock_r(&mut s, 1, &r);
+    }
+    assert_eq!(owner_and_depth(&r), (NONE, 0));
+}
+
+#[test]
+#[should_panic(expected = "too many times")]
+fn the_257th_lock_of_a_recursive_mutex_is_caught() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let r = RecursiveMutex::new();
+    for _ in 0..257 {
+        lock_r(&mut s, 1, &r);
+    }
+}
+
+#[test]
+#[should_panic(expected = "doesn't hold")]
+fn unlocking_someone_elses_recursive_mutex_is_caught() {
+    let mut s = sched([1, 1, 1, 1, 1]);
+    let r = RecursiveMutex::new();
+    lock_r(&mut s, 1, &r);
+    lock_r(&mut s, 1, &r); // held twice: the count must not let task 2 through
+    unlock_r(&mut s, 2, &r);
+}
+
 // --- queues --------------------------------------------------------------------------
 
 /// The current task sends `item`, as the firmware's `Queue::send` does: `Some(switch)`

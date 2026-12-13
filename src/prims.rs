@@ -1,5 +1,5 @@
-//! Task notifications, event groups and software timers on the board (`--features
-//! prims`). The kernel's host tests cover what each one decides; this image checks the
+//! Task notifications, event groups, software timers and the recursive mutex on the board
+//! (`--features prims`). The kernel's host tests cover what each one decides; this image checks the
 //! firmware around them: that a wake switches at once, that timeouts end on time, and
 //! that the timer daemon runs its callbacks when it should.
 //!
@@ -12,6 +12,7 @@
 //! |    |        |      | by the kernel's own work                               |
 //! | 5  | c      | 3    | waits on ISR_SEM, then for EV_S in ISR_GROUP (clears)  |
 //! | 6  | d      | 2    | waits for EV_S in ISR_GROUP (clears)                   |
+//! | 7  | e      | 3    | takes RECURSIVE when told to                           |
 //!
 //! Each round, `driver`:
 //!
@@ -24,6 +25,11 @@
 //!   EV_B, which completes both waits: `a` and then `b` must run before `set` returns,
 //!   both seeing EV_A, and `a`'s clear-on-exit leaves the group empty. Then it waits
 //!   20 ms for a bit nobody sets.
+//! - locks RECURSIVE three deep (the third time with `lock_timeout(0)`, which the owner
+//!   must get at once), then tells `e` to lock it: `e` preempts, has to wait and lends its
+//!   priority 3. Two unlocks must change nothing, and the third must hand the lock to `e`,
+//!   which runs at once. `e` locks it once more and unlocks twice, so it is free again
+//!   only if the handover gave `e` one lock, not `driver`'s three.
 //! - runs TICK, a 10 ms auto-reload timer, for exactly 100 periods (waking on the tick
 //!   of the 100th, which the higher-priority daemon handles first) and stops it; times a
 //!   50 ms one-shot; and starts a 1 s one-shot, then a 15 ms one while the daemon sleeps
@@ -42,11 +48,11 @@
 //!   couldn't see a missing cut. `c`, `d` and the timer read Timer3 when they run, so
 //!   the latency is counted from the interrupt itself.
 //!
-//! and prints five lines, parsed by `tools/hil.py`; keep them in sync. The 700-odd
+//! and prints six lines, parsed by `tools/hil.py`; keep them in sync. The 800-odd
 //! bytes also overfill the UART's 128-byte buffer, so `driver` waits for room through
 //! the transmit interrupt's `notify_from_isr` every round.
 
-use crate::sched::{self, event, EventGroup, Semaphore};
+use crate::sched::{self, event, EventGroup, RecursiveMutex, Semaphore};
 use crate::tick::{self, Stamp};
 use crate::timers::{self, Timer};
 use crate::uart::Uart0;
@@ -61,6 +67,7 @@ const A: usize = 3;
 const DAEMON: usize = 4;
 const C: usize = 5;
 const D: usize = 6;
+const E: usize = 7;
 
 /// `a`'s notification bits: the one `driver` wakes it with, and one it sends first that
 /// `a` doesn't wait for.
@@ -84,6 +91,8 @@ const MS: u16 = 250;
 const GRACE: u16 = 25;
 /// `driver`'s bit for "what the compare C interrupt woke has run" (`fire`).
 const N_DONE: u32 = 1 << 4;
+/// `driver` tells `e` to take RECURSIVE.
+const N_LOCK: u32 = 1 << 5;
 /// The bit the compare C interrupt sets in ISR_GROUP.
 const EV_S: u32 = 1 << 0;
 /// The one-shot the interrupt starts, and the one it stops before it expires.
@@ -93,6 +102,9 @@ const STOP_MS: u32 = 10;
 const US: u32 = 4;
 
 static SEMAPHORE: Semaphore = Semaphore::new(0);
+static RECURSIVE: RecursiveMutex = RecursiveMutex::new();
+/// How many times `e` has got RECURSIVE.
+static E_GOT: Shared<u8> = Shared::new(0);
 static GROUP: EventGroup = EventGroup::new();
 static mut SERIAL: Option<Uart0> = None;
 
@@ -167,6 +179,7 @@ pub unsafe fn spawn(serial: Uart0) {
         timers::spawn(DAEMON, 4);
         sched::spawn(C, 3, c);
         sched::spawn(D, 2, d);
+        sched::spawn(E, 3, e);
     }
 }
 
@@ -243,6 +256,42 @@ extern "C" fn d() -> ! {
         ran_after_fire(D, bits);
         sched::notify(DRIVER, N_DONE);
     }
+}
+
+extern "C" fn e() -> ! {
+    loop {
+        sched::notify_wait(N_LOCK);
+        RECURSIVE.lock(); // `driver` holds it: waits
+        E_GOT.set(E_GOT.get() + 1);
+        RECURSIVE.lock();
+        RECURSIVE.unlock();
+        RECURSIVE.unlock();
+    }
+}
+
+/// `driver`'s recursive mutex part: (the owner got it again at once, `e` waited and lent
+/// its priority, two of the three unlocks changed nothing, the third handed it over and
+/// `e` freed it).
+#[inline(never)]
+fn recursive() -> (bool, bool, bool, bool) {
+    let got = E_GOT.get();
+    let prio = || sched::task_info(DRIVER).0;
+    let waiting = || E_GOT.get() == got && prio() == 3;
+    RECURSIVE.lock();
+    RECURSIVE.lock();
+    let again = RECURSIVE.lock_timeout(0);
+    sched::notify(E, N_LOCK); // `e` outranks us: it has tried by the time this returns
+    let lent = waiting();
+    RECURSIVE.unlock();
+    RECURSIVE.unlock();
+    let kept = waiting();
+    RECURSIVE.unlock(); // the last: `e` gets it and runs before this returns
+    let handed = E_GOT.get() == got + 1 && prio() == 1;
+    let free = RECURSIVE.lock_timeout(0);
+    if free {
+        RECURSIVE.unlock();
+    }
+    (again, lent, kept, handed && free)
 }
 
 fn yes(ok: bool) -> &'static str {
@@ -550,6 +599,7 @@ extern "C" fn driver() -> ! {
     loop {
         let (at_once, kept, notify_us, semaphore_us, n_timeout) = notifications();
         let (both, got, cleared, e_timeout) = events();
+        let (again, lent, still, handed) = recursive();
         let (runs, late, stopped, once, once_us, near, near_us) = software_timers();
         let (tried, woken, off, worst, caught) = edge_wakes();
         let isr = from_isr();
@@ -563,6 +613,12 @@ extern "C" fn driver() -> ! {
             serial,
             "prims: events one set woke a then b {}, both got the bits {}, cleared on exit {}, {} ms timeout after {} us",
             yes(both), yes(got), yes(cleared), TIMEOUT_MS, e_timeout
+        )
+        .unwrap_infallible();
+        ufmt::uwriteln!(
+            serial,
+            "prims: recursive mutex locked again by its owner {}, waiter lent priority 3 {}, still so after two of three unlocks {}, handed over at the third and freed {}",
+            yes(again), yes(lent), yes(still), yes(handed)
         )
         .unwrap_infallible();
         ufmt::uwriteln!(
