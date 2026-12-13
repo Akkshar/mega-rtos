@@ -1,8 +1,109 @@
 # mega-rtos
 
+[![build](https://github.com/Akkshar/mega-rtos/actions/workflows/build.yml/badge.svg)](https://github.com/Akkshar/mega-rtos/actions/workflows/build.yml)
+[![hil](https://github.com/Akkshar/mega-rtos/actions/workflows/hil.yml/badge.svg)](https://github.com/Akkshar/mega-rtos/actions/workflows/hil.yml)
+
 A small preemptive RTOS for the Arduino Mega 2560 (ATmega2560, 16 MHz, 8 KB SRAM), written in Rust,
 with its timing measured on a logic analyser. It's a learning project: each milestone below teaches
 one layer, from register-level drivers down to a hand-written context switch.
+
+It has its own context switch in assembly, a tick that stops while every task sleeps, and the usual
+RTOS primitives, including mutexes with priority inheritance. Every blocking call has a version
+with a timeout, and the signalling calls also work from an interrupt. Every number on this page was
+measured on the board, with a cycle counter or a logic analyser, and a hardware-in-the-loop CI run
+fails if one gets worse. The sections after the [roadmap](#roadmap) are a development log: what each
+feature cost, and the bugs found on the way. Good places to start: [the bench reset
+bug](#the-bench-reset-bug), [tickless idle](#after-the-roadmap-tickless-idle), [priority
+inheritance](#after-the-uart-priority-inheritance) and [model-based random tests](#model-based-random-tests).
+
+## Features
+
+| Feature | FreeRTOS counterpart | Here |
+|---|---|---|
+| Preemptive fixed priorities; equal priorities share 5 ms slices | `configUSE_PREEMPTION`, `configUSE_TIME_SLICING` | `sched::spawn`, `sched::start` |
+| Cooperative yield | `taskYIELD()` | `yield_now()` |
+| Sleep until a deadline | `vTaskDelayUntil()` | `sleep_until()` |
+| Counting semaphore | `xSemaphoreCreateCounting()` | `Semaphore` |
+| Mutex with priority inheritance, also down a chain of owners | `xSemaphoreCreateMutex()` | `Mutex` |
+| Message queue of `Copy` items | `xQueueCreate()` | `Queue<T, C>` |
+| Task notifications, 32 bits per task | `xTaskNotify()`, `xTaskNotifyWait()` | `notify()`, `notify_wait()` |
+| Event groups: wait for any or all of a set of bits | `xEventGroupWaitBits()` | `EventGroup` |
+| Software timers, one-shot or periodic, run by a daemon task | `xTimerCreate()`, the timer service task | `timers::Timer` |
+| A timeout on every blocking call | the `xTicksToWait` argument | `take_timeout()`, `lock_timeout()`, `receive_timeout()`, … |
+| Calls from interrupts; the switch they cause waits for a software interrupt | `xSemaphoreGiveFromISR()` and friends, `portYIELD_FROM_ISR()` (PendSV on a Cortex-M) | `give_from_isr()`, `send_from_isr()`, `set_from_isr()`, `notify_from_isr()`, `Timer::start_from_isr()`; INT6 |
+| Tickless idle | `configUSE_TICKLESS_IDLE` | the idle task stretches Timer1's period |
+| Stack overflow check on every switch | `configCHECK_FOR_STACK_OVERFLOW` | a 4-byte guard at the bottom of each 320-byte stack |
+| Run-time stats and stack high-water marks | `vTaskGetRunTimeStats()`, `uxTaskGetStackHighWaterMark()` | the serial shell's `t` (`top`) |
+
+## Measured
+
+From hil [run 48855220180](https://github.com/Akkshar/mega-rtos/actions/runs/48855220180) on
+commit 4afaa3b; the rows marked † come from the logic analyser on the same firmware (2026-12-13). The
+board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
+
+| What | Result |
+|---|---|
+| Cooperative switch (`yield_now`, Timer3 cycle counter) | 609 cycles for a round trip of two switches: about **19 µs per switch** |
+| Preemptive switch: tick edge → the next task's own code running † | **31.25 µs** median of 99 (31.08–31.58) |
+| Interrupt latency: tick edge → the tick handler's Rust code running † | 9.0 µs with two busy tasks; 9–12.5 µs, median 11.5, in the demo |
+| Tick period † | 1 008.08 µs, σ 0.011 µs |
+| Semaphore take + give, uncontended | 47 cycles |
+| Mutex lock + unlock, uncontended | 70 cycles |
+| Queue send + receive of a 2-byte item | 90 cycles |
+| Task notifying itself + taking the bit | 100 cycles |
+| Notify → the higher-priority task it wakes running | 52 µs |
+| Give from an interrupt → the task it wakes running | 72 µs |
+| Priority inversion: a high-priority task waits for a lock a low one holds, while a medium one runs | 22 676 µs with a semaphore, **2 184 µs** with the mutex |
+| Software timer: callback after the tick it expires on | 104 µs at most |
+| Demo with six tasks: CPU busy, tick interrupts | 1.22 %; 18 per second instead of 1 000 (tickless) |
+| Demo image | 21 462 B flash (8.2 %), 3 062 B RAM (37.4 %) |
+
+## How it's tested
+
+- **Unit tests** (68) of the scheduler's logic, which lives in its own crate without any hardware
+  code and runs on the PC: [the kernel crate](#the-kernel-crate).
+- **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
+  crate the way the firmware does, and after every step its whole state is compared with a small
+  reference model. CI runs 400 seeds; 100 000 more found no bug. Of 78 bugs planted in the kernel crate
+  on purpose, the unit tests catch all 78 and the model test 76 ([details](#model-based-random-tests)).
+- **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds five firmware
+  images, flashes each one and makes 68 checks of what it prints. Each number has a gate a little
+  above what the board measures now, so a change that makes it a few percent slower fails the run.
+- **Logic analyser**: `tools/la.py` turns a sigrok capture into tick jitter, interrupt latency, a task
+  timeline and switch times ([measuring](#measuring-m6-and-testing-m7)).
+- `build.yml` runs on every push: all the firmware images, the tools' tests and the kernel crate's
+  tests.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    tasks["Tasks: one demo or test per Cargo feature<br/>demo.rs, bench.rs, inversion.rs, prims.rs, overflow.rs"]
+    isr["Interrupt handlers<br/>UART receive, Timer3 in the prims test"]
+    subgraph fw["firmware crate: src/"]
+        api["sched.rs: the API<br/>spawn, yield_now, sleep_until, Semaphore, Mutex,<br/>Queue, EventGroup, notify, the timeout and from-interrupt calls"]
+        daemon["timers.rs: the timer daemon task"]
+        mech["sched.rs: the mechanism<br/>critical sections, stacks and their guards, the register frame in naked asm,<br/>the Timer1 and INT6 vectors, the idle task"]
+        tick["tick.rs: 1 kHz tick, stretched while idle"]
+        uart["uart.rs: interrupt-driven UART"]
+    end
+    kernel["kernel crate: kernel/<br/>no hardware, tested on the PC<br/>Sched: pick, sleeper list, wait channels, counts,<br/>priority lending, queues, event bits; Timers"]
+    hw["ATmega2560: Timer1, Timer3, USART0, INT6 on PE6 as a software interrupt"]
+    tasks --> api
+    tasks --> daemon
+    daemon --> api
+    isr -->|"from-interrupt calls"| api
+    api -->|"what runs next"| kernel
+    api --> mech
+    mech --> tick
+    mech -->|"switch now, or through INT6 after an interrupt"| hw
+    tick --> hw
+    uart --> hw
+```
+
+A task's call enters `sched.rs`, which turns interrupts off, asks the kernel crate what changes and
+which task should run, and switches if that's another task. The kernel crate is plain code over plain
+data, so all of its decisions can be tested on the PC; `src/` keeps only what needs the hardware.
 
 ## Toolchain (installed 2026-11-17)
 
@@ -210,7 +311,7 @@ Each milestone ends with a number you measured, not just "it works".
   |---|---|---|
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
-  | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 156 µs, 26, 72 µs |
+  | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 156 µs, 26, 68 µs |
   | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 104 µs, 72 µs, 104 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 

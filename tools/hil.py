@@ -65,13 +65,13 @@ GATES = {
     # the others. 124 us while `blink` was a task that slept: the daemon scans its table
     # twice and waits on a notification with a deadline (168 us with three scans).
     "wake_latency_us": 180,
-    # demo: the receive interrupt that `t` raises -> the shell running, 72 us now (68 before
-    # timeouts, 64 before the receive queue: one 4 us step of the stamp each). The
+    # demo: the receive interrupt that `t` raises -> the shell running, 68 us now (72 for a
+    # while after timeouts, 64 before the receive queue; the stamp counts in 4 us steps). The
     # interrupt asks for the switch through INT6; without it the shell would wait for
     # the next tick that switches, milliseconds later.
     "key_latency_us": 100,
-    # demo: CPU busy in the busiest second after start-up, 1.28 % now (1.07 % before the
-    # producer's bursts, 1.24 % before the 24-byte key burst).
+    # demo: CPU busy in the busiest second after start-up, 1.22 % now (1.28 % in earlier
+    # runs; 1.07 % before the producer's bursts, 1.24 % before the 24-byte key burst).
     "busy_pct": 2.0,
     # demo: tick interrupts per second, 18 now (26 in the second the shell prints `top`);
     # 1 000 before tickless idle.
