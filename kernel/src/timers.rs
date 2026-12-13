@@ -12,15 +12,35 @@ use crate::passed;
 
 pub struct Timers<const M: usize> {
     /// Ticks between expiries; 0 for a one-shot timer.
-    pub period: [u32; M],
+    period: [u32; M],
     /// The tick of the next expiry, while `active`.
-    pub expiry: [u32; M],
-    pub active: [bool; M],
+    expiry: [u32; M],
+    active: [bool; M],
+    /// `earliest`'s last answer (`soonest == M`: no timer runs), kept while `fresh`. The
+    /// daemon scans after each callback to learn how long it may sleep; when it wakes
+    /// at that time and nothing has started or stopped a timer meanwhile, the table
+    /// holds what that scan saw, so `pop_due` uses its answer instead of scanning again.
+    /// Every change to the table clears `fresh`, which is why the fields are private.
+    soonest: u8,
+    soonest_at: u32,
+    fresh: bool,
 }
 
 impl<const M: usize> Timers<M> {
     pub const fn new() -> Self {
-        Timers { period: [0; M], expiry: [0; M], active: [false; M] }
+        Timers {
+            period: [0; M],
+            expiry: [0; M],
+            active: [false; M],
+            soonest: M as u8,
+            soonest_at: 0,
+            fresh: false,
+        }
+    }
+
+    /// Whether timer `id` runs.
+    pub fn active(&self, id: usize) -> bool {
+        self.active[id]
     }
 
     /// Starts timer `id`, or restarts it if it runs: it expires at tick `at`, then every
@@ -30,16 +50,19 @@ impl<const M: usize> Timers<M> {
         self.expiry[id] = at;
         self.period[id] = period;
         self.active[id] = true;
+        self.fresh = false;
     }
 
     /// Stops timer `id`; nothing happens if it isn't running.
     pub fn stop(&mut self, id: usize) {
         self.active[id] = false;
+        self.fresh = false;
     }
 
     /// The tick of the earliest expiry among the running timers, if any runs.
     pub fn next(&self) -> Option<u32> {
-        self.earliest().map(|(_, at)| at)
+        let (id, at) = self.earliest();
+        (usize::from(id) < M).then_some(at)
     }
 
     /// What the daemon does next at tick `now`. If a timer is due, the one that expired
@@ -47,14 +70,22 @@ impl<const M: usize> Timers<M> {
     /// one-shot, and comes back as `Due::Run` for the caller to run its callback and ask
     /// again. Otherwise the answer is how long the daemon may sleep: the same scan
     /// found the earliest expiry, so the daemon needn't ask `next` (one scan fewer on
-    /// every wake).
+    /// every wake). And when the daemon comes back at that tick with the table unchanged,
+    /// this call doesn't scan at all (`fresh`): one scan per callback instead of two.
     pub fn pop_due(&mut self, now: u32) -> Due {
-        let Some((id, at)) = self.earliest() else {
+        if !self.fresh {
+            (self.soonest, self.soonest_at) = self.earliest();
+            self.fresh = true;
+        }
+        let (id, at) = (usize::from(self.soonest), self.soonest_at);
+        if id >= M {
             return Due::Idle;
-        };
+        }
         if !passed(now, at) {
             return Due::At(at);
         }
+        // This timer moves on or stops, so the next call has to scan.
+        self.fresh = false;
         if self.period[id] == 0 {
             self.active[id] = false;
         } else {
@@ -67,16 +98,22 @@ impl<const M: usize> Timers<M> {
     /// compared by their signed difference, like the sleeper list's deadlines, so this
     /// keeps working across the u32 wrap as long as they lie within ~24 days of each
     /// other. The best expiry so far stays in registers: reloading it from the table on
-    /// every step made a scan cost about 140 cycles on the Mega.
-    fn earliest(&self) -> Option<(usize, u32)> {
-        let (mut best, mut best_at) = (M, 0);
-        for id in 0..M {
-            let at = self.expiry[id];
-            if self.active[id] && (best == M || (at.wrapping_sub(best_at) as i32) < 0) {
+    /// every step made a scan cost about 140 cycles on the Mega. `(M, 0)` when no timer
+    /// runs, rather than an `Option`: `pop_due` stores the answer as it is, and turning
+    /// `None` into that pair took three compare-and-selects (about 2 us). Ids are bytes,
+    /// as in `Sched::pick`, so `best == M` is one compare instead of two.
+    fn earliest(&self) -> (u8, u32) {
+        const { assert!(M < u8::MAX as usize, "timer ids must fit in a byte") };
+        let m = M as u8;
+        let (mut best, mut best_at) = (m, 0);
+        for id in 0..m {
+            let i = id as usize;
+            let at = self.expiry[i];
+            if self.active[i] && (best == m || (at.wrapping_sub(best_at) as i32) < 0) {
                 (best, best_at) = (id, at);
             }
         }
-        (best < M).then_some((best, best_at))
+        (best, best_at)
     }
 }
 
@@ -166,6 +203,29 @@ mod tests {
         assert_eq!(t.next(), Some(20));
         assert_eq!(fired(&mut t, 30), vec![2, 3, 1]);
         assert_eq!(t.next(), Some(40));
+    }
+
+    /// The daemon scans at 0, learns that timer 0 is due at 10 and sleeps; each change
+    /// to the table before it comes back must be seen instead of that scan's answer.
+    #[test]
+    fn a_change_after_a_scan_is_seen() {
+        let mut t = Timers::<4>::new();
+        t.start(0, 10, 0);
+        assert_eq!(t.pop_due(0), Due::At(10));
+        t.stop(0);
+        assert_eq!(t.pop_due(10), Due::Idle);
+
+        t.start(0, 10, 0);
+        assert_eq!(t.pop_due(0), Due::At(10));
+        t.start(0, 20, 0); // restarted, later
+        assert_eq!(t.pop_due(10), Due::At(20));
+
+        t.start(1, 5, 0); // another, earlier
+        assert_eq!(t.pop_due(5), Due::Run(1));
+        assert_eq!(t.pop_due(5), Due::At(20));
+        // Nothing changes now: the answer from that scan stands.
+        assert_eq!(t.pop_due(20), Due::Run(0));
+        assert_eq!(t.pop_due(20), Due::Idle);
     }
 
     #[test]

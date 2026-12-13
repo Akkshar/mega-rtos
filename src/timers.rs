@@ -70,7 +70,7 @@ impl Timer {
 
     pub fn active(&self) -> bool {
         // SAFETY: as in `start_at`.
-        interrupt::free(|_| unsafe { (*&raw const TABLE).active[self.id] })
+        interrupt::free(|_| unsafe { (*&raw const TABLE).active(self.id) })
     }
 
     /// For interrupt handlers (interrupts are off): `start`. If that wakes the daemon and

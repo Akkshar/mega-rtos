@@ -60,7 +60,7 @@ board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 ## How it's tested
 
-- **Unit tests** (68) of the scheduler's logic, which lives in its own crate without any hardware
+- **Unit tests** (69) of the scheduler's logic, which lives in its own crate without any hardware
   code and runs on the PC: [the kernel crate](#the-kernel-crate).
 - **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
   crate the way the firmware does, and after every step its whole state is compared with a small
@@ -307,8 +307,8 @@ Each milestone ends with a number you measured, not just "it works".
   |---|---|---|
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
-  | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 156 µs, 26, 68 µs |
-  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 104 µs, 72 µs, 104 µs |
+  | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 148 µs, 26, 68 µs |
+  | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 72 µs, 104 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
@@ -1299,6 +1299,32 @@ the best expiry in registers: about 90 cycles with one timer running. The rest i
 daemon does that `blink` didn't: a second scan after the callback (a callback may start or stop
 timers, so the table must be read again), an indirect call, and a notification wait with a
 deadline instead of a sleep, which checks the bits before and after. The gate moved to 180 µs.
+
+**One scan per callback (2026-12-13).** The demo has two spare task-ID codes, 6 and 7, so a test
+build had the daemon show them at points in its loop, and the analyser split its run (70.75 µs
+with the markers):
+switching in and the first scan 23.75 µs, `blink` 2 µs, the second scan 10.5 µs, the wait and
+switching out 34.5 µs. The daemon wakes at the tick its last scan named, and when nothing has
+started or stopped a timer meanwhile, the table still holds exactly what that scan saw. So the
+table now keeps that scan's answer (`soonest`, while `fresh`); `start`, `stop` and every pop clear
+`fresh`, and `pop_due` scans only when it is clear. The fields became private so nothing else can
+change the table behind the answer's back. Switching in plus the first scan fell to 17.0 µs. Storing
+the answer first made the other scan 2 µs slower: `earliest` returned an `Option`, and turning `None`
+into the stored pair took three compare-and-selects. It now returns the pair itself, `(M, 0)` for no
+timer, with byte-wide ids as in `pick`, and that scan is back to 10.75 µs.
+
+| On the board | before | after |
+|---|---|---|
+| the daemon's run, ID 2 shown → the next task's ID (analyser, demo) | 67.75–69.75 µs | 60.75–63.0 µs |
+| `consumer` running after a shared tick (analyser) | 222.5 / 291.0 µs | 215.75 / 284.0 µs |
+| demo: `consumer`'s worst wake after a send (the firmware's 4 µs stamp) | 156 µs | 148 µs |
+| prims: a 10 ms timer's callback after its tick | 104 µs | 96 µs |
+
+The rest of the run is the wait, 14 µs (the notification check, blocking, the sleeper-list
+insert), and the switch's save half, 21 µs (the registers, the run-time charge, `pick` over six
+tasks); neither repeats work the way the second scan did. A new host test restarts, stops and adds
+timers between a scan and the wake it named; leaving out any one of the three places that clear
+`fresh` fails it and the model test.
 
 One more cost shows on the stacks. Interrupts run on whichever task they interrupt, usually
 `idle`. Every 250 ms the tick now times out the daemon's wait through `time_out_due`, which saves 14

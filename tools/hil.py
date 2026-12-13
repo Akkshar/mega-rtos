@@ -60,10 +60,11 @@ GATES = {
     # bench: a task notifying itself and taking the bit, 100 now: twice a semaphore's
     # take + give, since both halves index the task's 4-byte bits and mask.
     "notify_cycles": 120,
-    # demo: consumer's worst wake-up after the producer's send, 156 us now: on the ticks
+    # demo: consumer's worst wake-up after the producer's send, 148 us now: on the ticks
     # the timer daemon (same priority, runs first) wakes on too to run `blink`. 88 us on
-    # the others. 124 us while `blink` was a task that slept: the daemon scans its table
-    # twice and waits on a notification with a deadline (168 us with three scans).
+    # the others. 124 us while `blink` was a task that slept: the daemon waits on a
+    # notification with a deadline and scans its table after each callback (168 us with
+    # three scans per wake, 156 with two, 148 since the table keeps its last answer).
     "wake_latency_us": 180,
     # demo: the receive interrupt that `t` raises -> the shell running, 68 us now (72 for a
     # while after timeouts, 64 before the receive queue; the stamp counts in 4 us steps). The
@@ -90,9 +91,10 @@ GATES = {
     # now (a semaphore give, the same way: 48 us).
     "notify_wake_us": 64,
     # prims: the timer daemon (above every other task) running a 10 ms timer's callback,
-    # after the tick it expired on: 104 us now, on every run (the tick that ends idle's
-    # stretched period undoes the daemon's timed wait, the switch, the table's scan); 96 us
-    # before the image had six timers (two more to scan) and seven tasks.
+    # after the tick it expired on: 96 us now, on every run (the tick that ends idle's
+    # stretched period undoes the daemon's timed wait, the switch; the table answers from
+    # its last scan). 104 us while it scanned again on every wake; 96 us also before the
+    # image had six timers (two more to scan) and seven tasks.
     "timer_late_us": 120,
     # prims: Timer3's compare C interrupt -> the task its give woke running, 72 us now
     # (the handler, INT6, the switch).
