@@ -144,7 +144,12 @@ Each milestone ends with a number you measured, not just "it works".
   *Done 2026-11-29* (`src/led.rs`, `src/uart.rs`): UBRR0 = 34 → 57 142 baud, **−0.79 %** vs 57 600
   (inside the ~±2 % a UART tolerates); the LED toggles with one store to PINB (a 1 in PINx flips
   PORTx). 2506 B flash, 69 B RAM. `arduino_hal` still supplies the entry point, the peripheral
-  singletons and `delay_ms`. Not yet checked on the analyser: the real bit time on TX.
+  singletons and `delay_ms`.
+  *TX measured on the analyser 2026-12-13* (12 MHz, on D1, the demo printing): a bit lasts
+  **17.642 µs** (56 684 baud), 0.81 % longer than the nominal 17.5 µs; four runs of 221
+  back-to-back bytes agree on that, and all 1 050 bytes decoded with a good stop bit. It is the
+  resonator's error again (M2 below). The host, opening the port at 57 142, is 0.8 % off; one at
+  57 600 is 1.6 % off, still inside the ~±2 % but with much less room than −0.79 % suggested.
 - [x] **M2: timebase.** Timer1 in CTC mode at 1 kHz (prescaler 64 → OCR1A = 249), an ISR that
   increments a tick counter and toggles D22. Measure period and jitter on the analyser.
   *Learn:* interrupts, critical sections (a `u32` tick isn't atomic on an 8-bit CPU), ISR latency.
