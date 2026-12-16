@@ -70,9 +70,7 @@ extern "C" fn pinger() -> ! {
     loop {
         let (mut min, mut max, mut total) = (u16::MAX, 0u16, 0u32);
         for _ in 0..ROUNDS {
-            let start = cycles();
-            sched::yield_now();
-            let round = cycles().wrapping_sub(start).saturating_sub(overhead);
+            let round = round_trip_once().saturating_sub(overhead);
             min = min.min(round);
             max = max.max(round);
             total += round as u32;
@@ -87,9 +85,10 @@ extern "C" fn pinger() -> ! {
             overhead
         )
         .unwrap_infallible();
-        let (sem, mutex) = time_locks(overhead);
-        let queue = time_queue(overhead);
-        let notify = time_notify(overhead);
+        let sem = best_of(overhead, semaphore_once);
+        let mutex = best_of(overhead, mutex_once);
+        let queue = best_of(overhead, queue_once);
+        let notify = best_of(overhead, notify_once);
         ufmt::uwriteln!(
             &mut serial,
             "bench: uncontended semaphore take+give min {}, mutex lock+unlock min {}, queue send+receive min {}, notify+wait min {} cycles over {} rounds",
@@ -116,52 +115,66 @@ extern "C" fn pinger() -> ! {
     }
 }
 
-/// Uncontended semaphore take + give and mutex lock + unlock: the minimum over ROUNDS.
-/// Each timing loop sits in a function of its own, so adding one doesn't change the
-/// registers, and so the cycle counts, of the others (a shared loop moved the
-/// semaphore's number from 49 to 56 when the queue's joined it).
-#[inline(never)]
-fn time_locks(overhead: u16) -> (u16, u16) {
-    let (mut sem, mut mutex) = (u16::MAX, u16::MAX);
+/// The fewest cycles `once` took over ROUNDS calls, less the counter reads' own cost.
+///
+/// Each `*_once` function reads the counter, does its operation one time and reads it
+/// again, with no loop inside, so the compiler has nothing of its own to place between
+/// the two reads; `pinger` times `round_trip_once` the same way. Until 2026-12-16 each
+/// operation had a timing loop of its own, and the loop's 32-bit counter was incremented
+/// and saved to the stack right after the first read (12 cycles, 20 for notify); before
+/// that, the semaphore and the mutex shared a loop, and the semaphore's `min` ran inside
+/// the mutex's window.
+fn best_of(overhead: u16, once: fn() -> u16) -> u16 {
+    let mut best = u16::MAX;
     for _ in 0..ROUNDS {
-        let start = cycles();
-        SEMAPHORE.take();
-        SEMAPHORE.give();
-        sem = sem.min(cycles().wrapping_sub(start).saturating_sub(overhead));
-        let start = cycles();
-        MUTEX.lock();
-        MUTEX.unlock();
-        mutex = mutex.min(cycles().wrapping_sub(start).saturating_sub(overhead));
+        best = best.min(once().saturating_sub(overhead));
     }
-    (sem, mutex)
+    best
+}
+
+/// A yield to `ponger` and back: two switches.
+#[inline(never)]
+fn round_trip_once() -> u16 {
+    let start = cycles();
+    sched::yield_now();
+    cycles().wrapping_sub(start)
+}
+
+/// Uncontended semaphore take + give.
+#[inline(never)]
+fn semaphore_once() -> u16 {
+    let start = cycles();
+    SEMAPHORE.take();
+    SEMAPHORE.give();
+    cycles().wrapping_sub(start)
+}
+
+/// Uncontended mutex lock + unlock.
+#[inline(never)]
+fn mutex_once() -> u16 {
+    let start = cycles();
+    MUTEX.lock();
+    MUTEX.unlock();
+    cycles().wrapping_sub(start)
 }
 
 /// Uncontended queue send + receive of a 2-byte item (the start time, so the number
 /// also shows the item came back out).
 #[inline(never)]
-fn time_queue(overhead: u16) -> u16 {
-    let mut queue = u16::MAX;
-    for _ in 0..ROUNDS {
-        let start = cycles();
-        QUEUE.send(start);
-        let item = QUEUE.receive();
-        queue = queue.min(cycles().wrapping_sub(item).saturating_sub(overhead));
-    }
-    queue
+fn queue_once() -> u16 {
+    QUEUE.send(cycles());
+    let item = QUEUE.receive();
+    cycles().wrapping_sub(item)
 }
 
 /// A notify to the running task itself, then its wait for that bit, which finds it set.
 #[inline(never)]
-fn time_notify(overhead: u16) -> u16 {
-    let mut notify = u16::MAX;
+fn notify_once() -> u16 {
     let me = sched::current();
-    for _ in 0..ROUNDS {
-        let start = cycles();
-        sched::notify(me, 1);
-        sched::notify_wait(1);
-        notify = notify.min(cycles().wrapping_sub(start).saturating_sub(overhead));
-    }
-    notify
+    let start = cycles();
+    sched::notify(me, 1);
+    sched::notify_wait(1);
+    cycles().wrapping_sub(start)
 }
 
 extern "C" fn ponger() -> ! {

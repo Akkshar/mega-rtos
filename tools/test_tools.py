@@ -282,22 +282,22 @@ class TestHilParsers(unittest.TestCase):
     def test_bench_needs_the_lock_line(self):
         log = [l for l in BENCH_LOG.splitlines() if "uncontended" not in l]
         _, checks = hil.check_bench(log)
-        self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])
-        self.assertFalse(checks["semaphore take+give <= 60 cycles"])
-        self.assertFalse(checks["queue send+receive <= 110 cycles"])
+        self.assertFalse(checks["mutex lock+unlock <= 70 cycles"])
+        self.assertFalse(checks["semaphore take+give <= 50 cycles"])
+        self.assertFalse(checks["queue send+receive <= 100 cycles"])
 
     def test_bench_before_the_queue(self):
         # The lock line ended after the mutex: those numbers still parse, the queue's fails.
         log = BENCH_LOG.replace(", queue send+receive min 90, notify+wait min 100", "")
         metrics, checks = hil.check_bench(log.splitlines())
         self.assertEqual(metrics["mutex_lock_unlock_cycles_min"], 70)
-        self.assertTrue(checks["mutex lock+unlock <= 90 cycles"])
-        self.assertFalse(checks["queue send+receive <= 110 cycles"])
+        self.assertTrue(checks["mutex lock+unlock <= 70 cycles"])
+        self.assertFalse(checks["queue send+receive <= 100 cycles"])
         _, checks = hil.check_bench(BENCH_LOG.replace("receive min 90", "receive min 130").splitlines())
-        self.assertFalse(checks["queue send+receive <= 110 cycles"])
+        self.assertFalse(checks["queue send+receive <= 100 cycles"])
 
     def test_bench_notify(self):
-        name = "notify+wait <= 120 cycles"
+        name = "notify+wait <= 115 cycles"
         # Before notifications the line ended after the queue.
         metrics, checks = hil.check_bench(BENCH_LOG.replace(", notify+wait min 100", "").splitlines())
         self.assertEqual(metrics["queue_send_receive_cycles_min"], 90)
@@ -317,9 +317,9 @@ class TestHilParsers(unittest.TestCase):
         _, checks = hil.check_bench(BENCH_LOG.replace("max 899", "max 1184").splitlines())
         self.assertFalse(checks["slowest round <= 970 cycles"])  # M6, before tickless idle
         _, checks = hil.check_bench(BENCH_LOG.replace("lock+unlock min 70", "lock+unlock min 154").splitlines())
-        self.assertFalse(checks["mutex lock+unlock <= 90 cycles"])  # before the waiter count
+        self.assertFalse(checks["mutex lock+unlock <= 70 cycles"])  # before the waiter count
         _, checks = hil.check_bench(BENCH_LOG.replace("take+give min 47", "take+give min 106").splitlines())
-        self.assertFalse(checks["semaphore take+give <= 60 cycles"])  # before its waiter count
+        self.assertFalse(checks["semaphore take+give <= 50 cycles"])  # before its waiter count
         # Before the `% TASKS` fix the demo's worst wake was 156 us, as on the timer daemon's
         # ticks now (gate 180), so the bench's round trip is what catches that one.
         _, checks = hil.check_bench(BENCH_LOG.replace("min 609", "min 1464").splitlines())

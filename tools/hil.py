@@ -42,24 +42,26 @@ KEY_BURST = b"t" + b" " * 23
 # the same on every run, so the margins can be tight. A change that is meant to move a
 # number updates its gate in the same commit. Override one with --gate NAME=VALUE.
 GATES = {
-    # bench: yield_now() round trip between two tasks. 609 now, 559 before every switch
+    # bench: yield_now() round trip between two tasks. 605 now (609 until the benchmark timed
+    # one call at a time, 2026-12-16), 559 before every switch
     # checked the stack guard; 664 before yield_now saved a short frame, 802 before the
     # range loops in pick(), 1 464 before the `% TASKS` fix.
     "round_trip_min_cycles": 650,
-    # bench: the slowest round in a report, the one the tick interrupt lands in. 899 now,
+    # bench: the slowest round in a report, the one the tick interrupt lands in. 895 now,
     # 849 before the stack guard, 950 before the short frame.
     "round_trip_max_cycles": 970,
-    # bench: uncontended semaphore take + give, 47 now; 106-109 while every give scanned
-    # the tasks for waiters.
-    "semaphore_cycles": 60,
-    # bench: uncontended mutex lock + unlock, 70 now (74 before timeouts, register allocation
-    # only); 154 without the waiter count's fast path.
-    "mutex_cycles": 90,
-    # bench: uncontended queue send + receive of a 2-byte item, 90 now (91 before timeouts).
-    "queue_cycles": 110,
-    # bench: a task notifying itself and taking the bit, 100 now: twice a semaphore's
-    # take + give, since both halves index the task's 4-byte bits and mask.
-    "notify_cycles": 120,
+    # bench: uncontended semaphore take + give, 35 now (47 with the loop counter in the
+    # window); 106-109 while every give scanned the tasks for waiters.
+    "semaphore_cycles": 50,
+    # bench: uncontended mutex lock + unlock, 48 now (70 with the semaphore's bookkeeping in
+    # the window); 154 without the waiter count's fast path.
+    "mutex_cycles": 70,
+    # bench: uncontended queue send + receive of a 2-byte item, 81 now (90 with the loop
+    # counter in the window).
+    "queue_cycles": 100,
+    # bench: a task notifying itself and taking the bit, 93 now (100 timed in a loop): both
+    # halves index the task's 4-byte bits and mask.
+    "notify_cycles": 115,
     # demo: consumer's worst wake-up after the producer's send, 148 us now: on the ticks
     # the timer daemon (same priority, runs first) wakes on too to run `blink`. 88 us on
     # the others. 124 us while `blink` was a task that slept: the daemon waits on a

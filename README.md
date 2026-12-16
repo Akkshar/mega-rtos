@@ -43,19 +43,21 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 
 From hil [run 49141478768](https://github.com/Akkshar/mega-rtos/actions/runs/49141478768) on
 commit d9a26d8; the rows marked † come from the logic analyser (2026-12-13) on the build at
-f3783a7, and haven't been re-measured since. The image size is the current build's.
+f3783a7, and haven't been re-measured since. The cycle counts come from local runs (2026-12-16)
+after [a fix to the benchmark](#clean-timing-windows-in-the-benchmark). The image size is the
+current build's.
 The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 | What | Result |
 |---|---|
-| Cooperative switch (`yield_now`, Timer3 cycle counter) | 609 cycles for a round trip of two switches: about **19 µs per switch** |
+| Cooperative switch (`yield_now`, Timer3 cycle counter) | 605 cycles for a round trip of two switches: about **19 µs per switch** |
 | Preemptive switch: tick edge → the next task's own code running † | **31.25 µs** median of 99 (31.08–31.58) |
 | Interrupt latency: tick edge → the tick handler's Rust code running † | 9.0 µs with two busy tasks; 9–12.75 µs, median 11.5, in the demo |
 | Tick period † | 1 008.08 µs, σ 0.011 µs |
-| Semaphore take + give, uncontended | 47 cycles |
-| Mutex lock + unlock, uncontended | 70 cycles |
-| Queue send + receive of a 2-byte item | 90 cycles |
-| Task notifying itself + taking the bit | 100 cycles |
+| Semaphore take + give, uncontended | 35 cycles |
+| Mutex lock + unlock, uncontended | 48 cycles |
+| Queue send + receive of a 2-byte item | 81 cycles |
+| Task notifying itself + taking the bit | 93 cycles |
 | Notify → the higher-priority task it wakes running | 52 µs |
 | Give from an interrupt → the task it wakes running | 72 µs with 7 tasks in the image; 76 µs with 8 ([why](#locking-it-again-a-recursive-mutex)) |
 | Priority inversion: a high-priority task waits for a lock a low one holds, while a medium one runs | 22 676 µs with a semaphore, **2 184 µs** with the mutex |
@@ -316,7 +318,7 @@ Each milestone ends with a number you measured, not just "it works".
 
   | Mode | Gates | Now |
   |---|---|---|
-  | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 60, mutex lock+unlock ≤ 90, queue send+receive ≤ 110, notify+wait ≤ 120 | 609, 899, 47, 70, 90, 100 |
+  | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 50, mutex lock+unlock ≤ 70, queue send+receive ≤ 100, notify+wait ≤ 115 | 605, 895, 35, 48, 81, 93 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
   | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 148 µs, 26, 68 µs |
   | suspend | no timing gate: 12 checks that each call does what it should, in three or more rounds ([suspend, resume and delete](#suspend-resume-and-delete)) | 52 µs from `resume` to the resumed task |
@@ -1273,10 +1275,10 @@ left `write_byte` at 50 instructions and 3 saved registers, against 86 and 7 bef
 comes from moving the wait out of line, not from notifications: the old wait could have been moved
 out the same way.
 
-**What it costs.** In the bench, a task notifying itself and taking the bit costs 100 cycles,
-twice a semaphore's take + give (47). Each half finds the task's 4-byte bits and mask by
-multiplying its id by 4, in its own critical section that reloads `current`. 12 of the cycles are
-the benchmark loop's own: short of registers, it stores six counter bytes inside the timed part.
+**What it costs.** In the bench, a task notifying itself and taking the bit costs 93 cycles,
+against 35 for a semaphore's take + give (100 and 47 before [a fix to the
+benchmark](#clean-timing-windows-in-the-benchmark)). Each half finds the task's 4-byte bits and
+mask by multiplying its id by 4, in its own critical section that reloads `current`.
 On the board a notify
 to a waiting higher-priority task gets it running 48–52 µs later, and a semaphore give 48 µs: the
 same at the stamp's 4 µs resolution. **So notifications are not faster here.** FreeRTOS's are,
@@ -1926,6 +1928,41 @@ that doesn't take the lent priority back fails that one check.
 
 The mutexes' checks for a suspended task cost the other images 28 to 86 bytes of flash. The
 context switch didn't change.
+
+## Clean timing windows in the benchmark
+
+The bench times each operation between two reads of Timer3, counting CPU cycles, and takes off
+what the two reads cost on their own. That only measures the operation if nothing else runs
+between the reads, and the compiler decides what does. The mutex's figure read 70 cycles in some
+runs and 73 in others, so I read the disassembly (`avr-objdump -d`) between each pair of reads:
+
+- The semaphore and the mutex shared one loop. The compiler had moved the semaphore's
+  bookkeeping, keeping its lowest count so far, to just after the mutex's first read: about 22
+  cycles inside the mutex's window, 3 more on a round that found a new lowest.
+- Every loop's 32-bit round counter was incremented and saved to the stack right after the first
+  read: 12 cycles in each window, about 20 in notify's.
+- The yield round trip's window held 4 one-cycle register copies, saving the loop's values across
+  the call.
+
+Now each operation has a small function that reads the counter, does the operation once and reads
+it again, and the 1 000 rounds run in the caller. With no loop inside, the compiler has nothing of
+its own to put between the reads; the disassembly shows only the operation there.
+
+| bench on the board, cycles | before | **after** |
+|---|---|---|
+| yield round trip, min / slowest | 609 / 899 | **605 / 895** |
+| semaphore take + give | 47 | **35** |
+| mutex lock + unlock | 70 or 73 | **48** |
+| queue send + receive of a 2-byte item | 90 | **81** |
+| a task notifying itself + taking the bit | 100 | **93** |
+
+The round trip, semaphore and mutex drop by exactly what their windows held: 4, 12 and 22 cycles.
+Queue and notify drop by less than their loops' 12 and 20. Called once, notify works out the task's
+addresses inside the window, which the loop did once, before it (seen in the disassembly); I
+haven't traced queue's missing 3 cycles. A task calls them once, too, so these are the figures to
+quote. Only the `bench` and `bench-detail` images changed (228 bytes smaller); the kernel's code is
+the same. The gates in `hil.py` moved down with the figures, keeping about the same room: semaphore
+≤ 50, mutex ≤ 70, queue ≤ 100, notify ≤ 115 cycles.
 
 ## Measuring (M6) and testing (M7)
 
