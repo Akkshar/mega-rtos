@@ -31,6 +31,9 @@ watchdog = []
 # Replace the demo with rounds that suspend, resume and delete tasks and check what each
 # one did about it.
 suspend = []
+# Replace the demo with a PID loop on a simulated plant, in rounds with and without a
+# higher-priority task taking the CPU in bursts.
+pid = []
 
 [dependencies]
 panic-halt = "1.0.0"

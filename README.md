@@ -14,7 +14,8 @@ measured on the board, with a cycle counter or a logic analyser, and a hardware-
 fails if one gets worse. The sections after the [roadmap](#roadmap) are a development log: what each
 feature cost, and the bugs found on the way. Good places to start: [the bench reset
 bug](#the-bench-reset-bug), [tickless idle](#after-the-roadmap-tickless-idle), [priority
-inheritance](#after-the-uart-priority-inheritance) and [model-based random tests](#model-based-random-tests).
+inheritance](#after-the-uart-priority-inheritance), [model-based random tests](#model-based-random-tests)
+and [what a late start costs a control loop](#what-a-late-start-costs-a-control-loop).
 
 ## Features
 
@@ -66,15 +67,15 @@ The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % s
 
 ## How it's tested
 
-- **Unit tests** (106) of the scheduler's logic, which lives in its own crate without any hardware
+- **Unit tests** (112) of the scheduler's logic, which lives in its own crate without any hardware
   code and runs on the PC: [the kernel crate](#the-kernel-crate).
 - **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
   crate the way the firmware does, and after every step its whole state is compared with a small
   reference model. CI runs 400 seeds; 100 000 more found no bug. Of 109 bugs planted in the kernel
   crate on purpose, the unit tests catch all 109 and the model tests 105
   ([details](#model-based-random-tests)).
-- **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds seven firmware
-  images, flashes each one and makes 105 checks of what it prints. Each number has a gate a little
+- **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds eight firmware
+  images, flashes each one and makes 117 checks of what it prints. Each number has a gate a little
   above what the board measures now, so a change that makes it a few percent slower fails the run.
 - **Logic analyser**: `tools/la.py` turns a sigrok capture into tick jitter, interrupt latency, a task
   timeline and switch times ([measuring](#measuring-m6-and-testing-m7)).
@@ -323,6 +324,7 @@ Each milestone ends with a number you measured, not just "it works".
   | suspend | no timing gate: 16 checks that each call does what it should, in three or more rounds ([suspend, resume and delete](#suspend-resume-and-delete), [`create`](#a-stack-pool-new-tasks-in-deleted-tasks-slots)) | 52 µs from `resume` to the resumed task, 172 µs for `create` |
   | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 4 for the [recursive mutex](#locking-it-again-a-recursive-mutex), 4 for the [stream buffer](#stream-buffers), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 76 µs, 112 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
+  | pid | no timing gate: 9 checks that a PID loop's rounds, with and without a task taking the CPU in bursts above it, come out as the PC predicts, the same in every pass ([a late start](#what-a-late-start-costs-a-control-loop)) | mean error 43.5, 59.4, 60.9 and 43.5 units |
 
   Each gate sits a little above what the board measures now, so a regression of a few percent fails
   the run. A change that is meant to move a number updates its gate in the same commit, and
@@ -2006,6 +2008,51 @@ haven't traced queue's missing 3 cycles. A task calls them once, too, so these a
 quote. Only the `bench` and `bench-detail` images changed (228 bytes smaller); the kernel's code is
 the same. The gates in `hil.py` moved down with the figures, keeping about the same room: semaphore
 ≤ 50, mutex ≤ 70, queue ≤ 100, notify ≤ 115 cycles.
+
+## What a late start costs a control loop
+
+Why should an RTOS care whether a task starts 50 µs or 8 ms after its tick? A control loop is the
+usual answer, and `--features pid` shows it on the board with no parts attached: a PID controller
+holds a simulated plant at a setpoint while another task takes the CPU in bursts.
+
+- **The plant** is two lags in series, like a heater element warming the sensor that reads it,
+  with time constants of 8 and 32 ms. It lives in `kernel::control` and moves only when the
+  controller looks at it: each sample first catches it up to the present, a millisecond at a time,
+  with the drive held where it was. That's all a real plant does between samples, so it needs no
+  task of its own. The time constants are powers of two so that a millisecond's step is two
+  shifts: the AVR has no divide instruction, and does a 32-bit division in a software loop.
+- **The controller** runs every 10 ms (`sleep_until` on fixed deadlines). Its setpoint flips
+  between 0 and 1 000 units every 250 ms, and a round lasts 4 s, so each round has 16 steps to
+  follow. The driver makes it for each round with [`create`](#a-stack-pool-new-tasks-in-deleted-tasks-slots),
+  at the priority the round needs, and it deletes itself at the end.
+- **The bursts** come from a task at priority 3 that keeps the CPU busy for 1–8 ms after gaps of
+  2–12 ms, from a fixed seed, so every round meets the same bursts.
+
+On the board, every pass of the four rounds prints the same lines:
+
+| Round | Controller | Samples that started after their tick | Latest start | Mean error (units) |
+|---|---|---|---|---|
+| 1 | alone, priority 2 | 0 of 400 | 48 µs after its tick | 43.5 |
+| 2 | below the bursts (priority 2 under 3); takes every step to be 10 ms | 161 of 400 | 8 220 µs | 59.4 (+37 %) |
+| 3 | the same, but times each step and uses that | 161 of 400 | 8 220 µs | 60.9 (+40 %) |
+| 4 | above the bursts, priority 4 | 0 of 400 | 60 µs | 43.5 |
+
+- **Late starts cost 37 % more error**, though the controller still ran once every period.
+- **Timing each step didn't win any of it back; it made the error slightly worse.** A late sample
+  means the plant spent up to 8 ms longer with the old drive. Using the true step fixes the
+  integral's and the derivative's arithmetic, but it can't give the plant those milliseconds back.
+- **Priority fixed it entirely.** Above the bursts every sample started in its own tick, and the
+  error was round 1's to the digit. That's the idea behind rate-monotonic scheduling: the task
+  whose timing matters most, usually the one with the shortest period, gets the highest priority.
+
+The board printed exactly the numbers the PC predicts: the same `kernel::control` code runs in
+`cargo test`, which models the bursts and the late starts and asserts 43.5, 59.4 and 60.9 units
+and 161 late samples. `hil.py --mode pid` checks those numbers, that round 4 equals round 1, and
+that two passes agree, so a scheduler change that made the controller start a tick late
+somewhere would change the numbers and fail the run.
+
+One limit: the plant moves in 1 ms steps, so a start that's late but still inside its tick (the 48
+and 60 µs above) costs nothing here. A real plant would feel those too; this one can't show it.
 
 ## Measuring (M6) and testing (M7)
 

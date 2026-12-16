@@ -91,6 +91,14 @@ suspend: new tasks took deleted tasks' slots with fresh stacks yes, a third foun
 """
 SUSPEND_LOG = "mega-rtos suspend: 6 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)\n" + SUSPEND_ROUND * 3
 
+PID_PASS = """\
+pid: round 1, alone: mean error 43.5 units, 0 of 400 samples late, the latest 48 us after its tick
+pid: round 2, below the bursts: mean error 59.4 units, 161 of 400 samples late, the latest 8220 us after its tick
+pid: round 3, below the bursts, timing each step: mean error 60.9 units, 161 of 400 samples late, the latest 8220 us after its tick
+pid: round 4, above the bursts: mean error 43.5 units, 0 of 400 samples late, the latest 60 us after its tick
+"""
+PID_LOG = "mega-rtos pid: 4 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)\n" + PID_PASS * 2
+
 INVERSION_LOG = """\
 mega-rtos inversion: 4 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)
 inversion: semaphore wait 22676-22676 us (low at prio 1), mutex wait 2184-2184 us (low at prio 3), 3 rounds each; \
@@ -382,6 +390,35 @@ class TestHilParsers(unittest.TestCase):
         _, checks = hil.check_suspend(lines[:15])
         self.assertFalse(checks["at least 3 rounds"])
         _, checks = hil.check_suspend(lines[:1])
+        self.assertEqual(sum(checks.values()), 3, checks)
+
+    def test_pid(self):
+        metrics, checks = hil.check_pid(PID_LOG.splitlines())
+        self.assertEqual((metrics["passes"], metrics["round2_error_tenths"], metrics["round4_latest_us"]),
+                         (2, [594], [60, 60]))
+        self.assertTrue(all(checks.values()), checks)
+        self.assertEqual(len(checks), 12)
+        lines = PID_LOG.splitlines()
+
+        def failed(changed):
+            return [name for name, ok in hil.check_pid(changed)[1].items() if not ok]
+
+        # Round 4 a tenth off round 1, in the second pass: not deterministic, not round 1's,
+        # not the prediction.
+        off = lines[:8] + [lines[8].replace("43.5", "43.6")]
+        self.assertEqual(failed(off), ["pid: every pass prints the same numbers",
+                                       "pid: above the bursts, the error is exactly round 1's",
+                                       "pid: the numbers are the ones the PC predicts"])
+        # A late sample with the controller above the bursts.
+        late = [line.replace("0 of 400", "1 of 400") if "round 4" in line else line for line in lines]
+        self.assertIn("pid: above the bursts, every sample starts in its own tick", failed(late))
+        # Late starts that cost too little.
+        cheap = [line.replace("59.4", "49.0") for line in lines]
+        self.assertEqual(failed(cheap), ["pid: late starts cost at least 15 % more error",
+                                         "pid: the numbers are the ones the PC predicts"])
+        # One pass, or a board that only printed its banner.
+        self.assertEqual(failed(lines[:5]), ["pid: at least 2 passes of the four rounds"])
+        _, checks = hil.check_pid(lines[:1])
         self.assertEqual(sum(checks.values()), 3, checks)
 
     def test_overflow(self):

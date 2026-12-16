@@ -24,6 +24,7 @@ use core::ptr::null;
 pub mod timers;
 pub use timers::{Due, Timers};
 pub mod watch;
+pub mod control;
 pub use watch::Watch;
 
 /// Ends the sleeper list; an unowned mutex's owner.

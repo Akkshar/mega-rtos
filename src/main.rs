@@ -8,7 +8,8 @@
 //! purpose (`overflow.rs`), or with `--features watchdog` to a task that stops checking in
 //! with the task watchdog (`watchdog_test.rs`), or
 //! with `--features suspend` to tasks that are suspended, resumed and deleted
-//! (`suspend.rs`), and starts the scheduler (`sched.rs`).
+//! (`suspend.rs`), or with `--features pid` to a PID loop on a simulated plant (`pid.rs`),
+//! and starts the scheduler (`sched.rs`).
 //! Debug pins for the logic analyser:
 //!
 //!   D11 (OC1A)  toggled by Timer1 hardware at every tick (compare match)
@@ -35,7 +36,8 @@
         feature = "overflow",
         feature = "prims",
         feature = "watchdog",
-        feature = "suspend"
+        feature = "suspend",
+        feature = "pid"
     ),
     allow(dead_code)
 )]
@@ -47,8 +49,9 @@ const _: () = assert!(
         + cfg!(feature = "prims") as u8
         + cfg!(feature = "watchdog") as u8
         + cfg!(feature = "suspend") as u8
+        + cfg!(feature = "pid") as u8
         <= 1,
-    "`bench`, `inversion`, `overflow`, `prims`, `watchdog` and `suspend` each replace the demo; build one at a time"
+    "`bench`, `inversion`, `overflow`, `prims`, `watchdog`, `suspend` and `pid` each replace the demo; build one at a time"
 );
 
 #[cfg(feature = "bench")]
@@ -59,7 +62,8 @@ mod bench;
         feature = "overflow",
         feature = "prims",
         feature = "watchdog",
-        feature = "suspend"
+        feature = "suspend",
+        feature = "pid"
     )))]
 mod demo;
 #[cfg(feature = "inversion")]
@@ -81,6 +85,8 @@ mod watchdog;
 mod watchdog_test;
 #[cfg(feature = "suspend")]
 mod suspend;
+#[cfg(feature = "pid")]
+mod pid;
 
 use arduino_hal::prelude::*;
 use panic_halt as _;
@@ -100,6 +106,8 @@ const MODE: &str = if cfg!(feature = "bench-preempt") {
     "watchdog"
 } else if cfg!(feature = "suspend") {
     "suspend"
+} else if cfg!(feature = "pid") {
+    "pid"
 } else {
     "M5 demo"
 };
@@ -150,7 +158,8 @@ fn main() -> ! {
         feature = "overflow",
         feature = "prims",
         feature = "watchdog",
-        feature = "suspend"
+        feature = "suspend",
+        feature = "pid"
     )))]
         demo::spawn(led, serial);
         #[cfg(feature = "prims")]
@@ -172,6 +181,11 @@ fn main() -> ! {
         {
             drop(led);
             suspend::spawn(serial);
+        }
+        #[cfg(feature = "pid")]
+        {
+            drop(led);
+            pid::spawn(serial);
         }
         #[cfg(feature = "inversion")]
         {

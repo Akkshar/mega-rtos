@@ -142,6 +142,14 @@ STOPPED = re.compile(r"watchdog test: worker stops checking in at t=(\d+) ms")
 WDT_NOTE = re.compile(r"watchdog reset: task (\d+) missed its check-in \(deadline tick (\d+), noticed at (\d+)\)")
 WDT_PERIOD_MS = 200  # src/watchdog_test.rs: worker's period
 WDT_LOOK_MS = 100  # src/watchdog.rs CHECK_EVERY: the most a missed deadline can go unnoticed
+# src/pid.rs prints a line per round, four rounds to a pass.
+PID_LINE = re.compile(r"pid: round (\d), ([a-z ,]+): mean error (\d+)\.(\d) units, (\d+) of (\d+) samples late, "
+                      r"the latest (\d+) us after its tick")
+PID_PASSES = 2
+# What the PC predicts for each round (kernel/src/control.rs,
+# late_starts_cost_error_that_timing_each_step_doesnt_win_back): mean error in tenths of a
+# unit, and samples late. Round 4 must come out as round 1. Keep the two in sync.
+PID_EXPECTED = {1: (435, 0), 2: (594, 161), 3: (609, 161), 4: (435, 0)}
 # src/suspend.rs prints these seven lines each round; each yes/no is a check of its own.
 SUSPEND_ROUNDS = 3
 SUSPEND_LINES = [
@@ -496,6 +504,47 @@ def check_suspend(lines):
     return metrics, checks
 
 
+def check_pid(lines):
+    """The pid build (src/pid.rs) runs a PID loop on a simulated plant in four rounds: alone,
+    below a task that takes the CPU in bursts (assuming the 10 ms step, then timing each
+    one), and above it. Each line gives the round's mean error and how many samples started
+    late. The rounds are deterministic, so every pass must print the same numbers, and they
+    must be the ones the PC predicts from the same code."""
+    rows = {}
+    for m in map(PID_LINE.search, lines):
+        if m:
+            rows.setdefault(int(m[1]), []).append(
+                {"error": int(m[3]) * 10 + int(m[4]), "late": int(m[5]), "samples": int(m[6]),
+                 "latest_us": int(m[7])})
+    passes = min((len(rows.get(n, [])) for n in PID_EXPECTED), default=0)
+    metrics = {"passes": passes}
+    for n in PID_EXPECTED:
+        r = rows.get(n, [])
+        metrics[f"round{n}_error_tenths"] = sorted({x["error"] for x in r})
+        metrics[f"round{n}_late"] = sorted({x["late"] for x in r})
+        metrics[f"round{n}_latest_us"] = [min(x["latest_us"] for x in r), max(x["latest_us"] for x in r)] if r else None
+
+    def first(n, key):
+        return rows[n][0][key] if rows.get(n) else None
+
+    same = passes > 0 and all(len({(x["error"], x["late"]) for x in rows[n]}) == 1 for n in PID_EXPECTED)
+    alone, below, timed = first(1, "error"), first(2, "error"), first(3, "error")
+    checks = booted(lines, "pid")
+    checks[f"pid: at least {PID_PASSES} passes of the four rounds"] = passes >= PID_PASSES
+    checks["pid: every pass prints the same numbers"] = same
+    checks["pid: alone, every sample starts in its own tick"] = passes > 0 and all(x["late"] == 0 for x in rows[1])
+    checks["pid: below the bursts, samples start late"] = passes > 0 and all(x["late"] > 0 for x in rows[2])
+    checks["pid: late starts cost at least 15 % more error"] = passes > 0 and below * 100 >= alone * 115
+    checks["pid: timing each step doesn't win that back"] = passes > 0 and timed * 100 >= alone * 110
+    checks["pid: above the bursts, every sample starts in its own tick"] = passes > 0 and all(
+        x["late"] == 0 for x in rows[4])
+    checks["pid: above the bursts, the error is exactly round 1's"] = passes > 0 and all(
+        x["error"] == alone for x in rows[4])
+    checks["pid: the numbers are the ones the PC predicts"] = same and all(
+        (first(n, "error"), first(n, "late")) == want for n, want in PID_EXPECTED.items())
+    return metrics, checks
+
+
 def check_preempt(lines):
     """The bench-preempt build prints only its banner: its tasks spin without yielding,
     and the switch timing comes from the logic analyser (la.py analyze --preempt)."""
@@ -669,9 +718,10 @@ def main():
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--elf", required=True)
     ap.add_argument("--mode", choices=["demo", "bench", "preempt", "inversion", "overflow", "prims", "watchdog",
-                                       "suspend"],
+                                       "suspend", "pid"],
                     required=True)
-    ap.add_argument("--seconds", type=float, help="how long to read (default 6, prims 12: a round takes 2.6 s)")
+    ap.add_argument("--seconds", type=float,
+                    help="how long to read (default 6; prims 12, a round takes 2.6 s; pid 36, a pass takes 16 s)")
     ap.add_argument("--no-flash", action="store_true", help="only read and check the running firmware")
     ap.add_argument("--gate", action="append", default=[], metavar="NAME=VALUE",
                     help=f"override a performance gate (repeatable): {', '.join(GATES)}")
@@ -689,7 +739,7 @@ def main():
     guard.check(args.force)
     if not args.no_flash:
         flash(args.port, args.elf)
-    seconds = args.seconds or (12 if args.mode == "prims" else 6)
+    seconds = args.seconds or {"prims": 12, "pid": 36}.get(args.mode, 6)
     key_after = {"demo": (REPORT, 2, KEY_BURST), "watchdog": (PAUSED, 1, b"h")}.get(args.mode)
     lines = capture(args.port, args.baud, seconds, key_after)
     if args.log:
@@ -709,6 +759,8 @@ def main():
         metrics, checks = check_watchdog(lines)
     elif args.mode == "suspend":
         metrics, checks = check_suspend(lines)
+    elif args.mode == "pid":
+        metrics, checks = check_pid(lines)
     else:
         metrics, checks = check_preempt(lines)
 

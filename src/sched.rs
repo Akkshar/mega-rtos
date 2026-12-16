@@ -110,7 +110,7 @@ pub type Stack = [u8; STACK_SIZE];
 /// `inversion` build idle plus low, medium and high, the `prims` build idle plus driver,
 /// five waiters and the timer daemon, the `overflow` build idle plus the task that
 /// overruns its stack, and the `watchdog` build idle plus a watched worker and the task
-/// that tells it to stop checking in.
+/// that tells it to stop checking in, and the `pid` build idle plus driver, bursts and controller.
 pub const TASKS: usize = if cfg!(feature = "bench") {
     3
 } else if cfg!(feature = "inversion") {
@@ -121,6 +121,8 @@ pub const TASKS: usize = if cfg!(feature = "bench") {
     2
 } else if cfg!(feature = "watchdog") {
     3
+} else if cfg!(feature = "pid") {
+    4
 } else {
     6
 };
