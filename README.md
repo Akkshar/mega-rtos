@@ -42,11 +42,9 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 
 ## Measured
 
-From hil [run 49141478768](https://github.com/Akkshar/mega-rtos/actions/runs/49141478768) on
-commit d9a26d8; the rows marked † come from the logic analyser (2026-12-13) on the build at
-f3783a7, and haven't been re-measured since. The cycle counts come from local runs (2026-12-16)
-after [a fix to the benchmark](#clean-timing-windows-in-the-benchmark). The image size is the
-current build's.
+From hil [run 49875583137](https://github.com/Akkshar/mega-rtos/actions/runs/49875583137) on
+commit aacf9b8; the rows marked † come from the logic analyser (2026-12-13) on the build at
+f3783a7, and haven't been re-measured since. The image size is the current build's.
 The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % slow.
 
 | What | Result |
@@ -63,7 +61,7 @@ The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % s
 | Give from an interrupt → the task it wakes running | 72 µs with 7 tasks in the image; 76 µs with 8 ([why](#locking-it-again-a-recursive-mutex)) |
 | Priority inversion: a high-priority task waits for a lock a low one holds, while a medium one runs | 22 676 µs with a semaphore, **2 184 µs** with the mutex |
 | Software timer: callback after the tick it expires on | 96 µs at most |
-| Demo with six tasks: CPU busy, tick interrupts | 1.22 %; 18 per second instead of 1 000 (tickless) |
+| Demo with six tasks: CPU busy, tick interrupts | 1.21 % at most; 17–25 per second instead of 1 000 (tickless) |
 | Demo image | 21 430 B flash (8.2 %), 3 148 B RAM (38.4 %) |
 
 ## How it's tested
