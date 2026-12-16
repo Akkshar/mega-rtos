@@ -764,6 +764,26 @@ impl<const N: usize> Sched<N> {
         switch
     }
 
+    /// A slot a new task can have: the lowest-numbered one that was deleted or never
+    /// used, both of which have no priority of their own. None if every slot is taken.
+    pub fn free_slot(&self) -> Option<usize> {
+        (0..N).find(|&t| t != IDLE && self.base_prio[t] == 0)
+    }
+
+    /// Gives free slot `t` to a new task at priority `prio` (FreeRTOS's `xTaskCreate` after
+    /// a `vTaskDelete`). The task starts suspended, so the slot is taken but nothing runs
+    /// on its stack while the firmware builds a fresh one; `resume` then starts it.
+    ///
+    /// `delete` already took the old task out of every wait and off the sleeper list, and
+    /// each wait sets its other fields afresh. Only notification bits are left over: other
+    /// tasks can still notify a deleted task.
+    pub fn reuse(&mut self, t: usize, prio: u8) {
+        assert!(t != IDLE && self.base_prio[t] == 0, "that slot isn't free");
+        self.notify_bits[t] = 0;
+        self.add(t, prio); // Ready, its own priority `prio`; asserts that isn't 0
+        self.prio[t] = 0; // suspended until `resume`
+    }
+
     /// `lock` for a recursive mutex: if the current task already holds it, counts one more
     /// lock (false: done), else as `lock`.
     ///

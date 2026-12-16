@@ -129,7 +129,7 @@ pub const IDLE: usize = kernel::IDLE;
 /// Ticks a task may run before an equal-priority task gets a turn.
 pub const SLICE: u8 = 5;
 const MAIN: usize = TASKS; // the boot context; parked forever once `start` runs
-const FRAME: usize = 38;
+pub const FRAME: usize = 38;
 const PAINT: u8 = 0xA5;
 /// The bottom GUARD bytes of every task's stack keep the paint `spawn` puts there unless
 /// the task, or an interrupt on top of it, got that close to the end of its stack.
@@ -138,11 +138,12 @@ pub const GUARD: usize = 4;
 
 static mut STACKS: [Stack; TASKS] = [[0; STACK_SIZE]; TASKS];
 
-// Written only by `spawn` (before interrupts are enabled) or with interrupts off
-// (the tick ISR, the yield path, and the critical sections below).
+// Written by `spawn` (before interrupts are enabled) and `create` (for a task that can't
+// run yet), or with interrupts off (the tick ISR, the yield path, and the critical
+// sections below).
 static mut SAVED_SP: [u16; TASKS + 1] = [0; TASKS + 1];
 /// 1 if the task's saved frame is `yield_now`'s short one, 0 for the whole frame
-/// (`spawn` builds a whole one).
+/// (`spawn` and `create` build a whole one; `create` sets 0 here again).
 static mut SHORT: [u8; TASKS + 1] = [0; TASKS + 1];
 /// Where each task's stack starts (its lowest address, where the guard is). The boot
 /// context's entry points at painted bytes of its own, so `next_task` can check
@@ -236,6 +237,45 @@ macro_rules! restore_context {
 /// SAFETY: must run before interrupts are enabled, once per id.
 pub unsafe fn spawn(id: usize, prio: u8, entry: extern "C" fn() -> !) {
     k().add(id, prio); // checks that only idle has priority 0
+    unsafe { prepare(id, entry) };
+}
+
+/// Starts a new task at priority `prio` in a free slot: one whose task was deleted, or
+/// that no task was spawned in. Returns its id, or None if every slot is taken. This is
+/// FreeRTOS's `xTaskCreate` after a `vTaskDelete` has freed some memory, without a heap:
+/// every task's stack is already in `STACKS`, which is the pool. Call it from a task.
+///
+/// A slot whose deleted task held a mutex passes that mutex on to the new task, which is
+/// one more reason to delete only tasks that hold none.
+#[allow(dead_code)]
+pub fn create(prio: u8, entry: extern "C" fn() -> !) -> Option<usize> {
+    let id = interrupt::free(|_| {
+        let id = k().free_slot()?;
+        k().reuse(id, prio); // taken, but suspended: nothing runs on its stack yet
+        // SAFETY: interrupts are off, and only the running task's entries change.
+        unsafe {
+            // `prepare` builds a whole frame; the slot's last task may have left a short one.
+            SHORT[id] = 0;
+            #[cfg(not(feature = "bench"))]
+            {
+                run_clock::RUN[id] = 0;
+            }
+        }
+        Some(id)
+    })?;
+    // Painting 320 bytes takes about 110 us (`create` as a whole, 172 us on the board), so
+    // it happens with interrupts on.
+    // SAFETY: the task in slot `id` is suspended, and nobody else knows its id yet.
+    unsafe { prepare(id, entry) };
+    resume(id); // switches at once if the new task outranks this one
+    Some(id)
+}
+
+/// Paints task `id`'s stack and builds the frame through which the first switch to it
+/// "returns" into `entry`.
+///
+/// SAFETY: nothing may run on `STACKS[id]` until this returns.
+unsafe fn prepare(id: usize, entry: extern "C" fn() -> !) {
     unsafe {
         let base = (&raw mut STACKS[id]) as *mut u8;
         // Painting the stack lets `stack_used` find the high-water mark later.

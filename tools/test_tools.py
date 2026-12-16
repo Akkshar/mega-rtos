@@ -87,6 +87,7 @@ suspend: a sleep resumed early ran on time yes, one resumed late ran at once yes
 suspend: a busy task stopped dead yes and went on yes
 suspend: a mutex waiter's lent priority was taken back yes, unlock passed it over yes, resume handed it over yes
 suspend: a deleted task stayed gone yes, a give past a deleted waiter stayed in the semaphore yes
+suspend: new tasks took deleted tasks' slots with fresh stacks yes, a third found none yes, they ran at their priority yes, one above the caller ran at once yes, create took 90 us
 """
 SUSPEND_LOG = "mega-rtos suspend: 6 tasks, 5 ms slices, UART 57142 baud (UBRR0=34)\n" + SUSPEND_ROUND * 3
 
@@ -366,19 +367,19 @@ class TestHilParsers(unittest.TestCase):
 
     def test_suspend(self):
         metrics, checks = hil.check_suspend(SUSPEND_LOG.splitlines())
-        self.assertEqual((metrics["rounds"], metrics["resume_wake_us"]), (3, [52, 52]))
+        self.assertEqual((metrics["rounds"], metrics["resume_wake_us"], metrics["create_us"]), (3, [52, 52], [90, 90]))
         self.assertTrue(all(checks.values()), checks)
-        self.assertEqual(len(checks), 16)
+        self.assertEqual(len(checks), 20)
         # One "no" in one round fails its check and no other.
         lines = SUSPEND_LOG.splitlines()
-        for i in range(1, 7):
+        for i in range(1, 8):
             for n in range(lines[i].count(" yes")):
                 parts = lines[i].split(" yes")
                 bad = " yes".join(parts[: n + 1]) + " no" + " yes".join([""] + parts[n + 1 :])
                 _, checks = hil.check_suspend(lines[:i] + [bad] + lines[i + 1 :])
                 self.assertEqual([ok for ok in checks.values() if not ok], [False], bad)
         # Too few rounds, or a board that only printed its banner.
-        _, checks = hil.check_suspend(lines[:13])
+        _, checks = hil.check_suspend(lines[:15])
         self.assertFalse(checks["at least 3 rounds"])
         _, checks = hil.check_suspend(lines[:1])
         self.assertEqual(sum(checks.values()), 3, checks)

@@ -9,6 +9,8 @@
 //! | 3  | busy    | 1    | counts in a loop and never waits                      |
 //! | 4  | doomed  | 3    | deletes itself on its first notification              |
 //! | 5  | blocked | 3    | waits on SEMAPHORE until driver deletes it            |
+//! | 4, 5 | newcomer | 1 or 3 | created by driver in the slots above: counts its run |
+//! |    |         |      | and deletes itself                                    |
 //!
 //! Each round, `driver`:
 //!
@@ -25,8 +27,12 @@
 //! - in the first round only, has `doomed` delete itself and deletes `blocked`. From
 //!   then on `resume` must not bring `doomed` back, and a `give` to SEMAPHORE must stay
 //!   there, though `blocked` was waiting for it.
+//! - creates two newcomers below its own priority: they must take the slots of `doomed`
+//!   and `blocked`, with stacks that hold only their first frame, and a third `create`
+//!   must find no slot. They must run once `driver` sleeps, and delete themselves. A
+//!   newcomer above `driver` must then run before `create` returns, in slot 4 again.
 //!
-//! and prints six lines, parsed by `tools/hil.py`; keep them in sync.
+//! and prints seven lines, parsed by `tools/hil.py`; keep them in sync.
 
 use crate::sched::{self, Mutex, Semaphore};
 use crate::tick::{self, Stamp};
@@ -83,6 +89,8 @@ static BUSY_COUNT: Shared<u32> = Shared::new(0);
 static DOOMED_RUNS: Shared<u8> = Shared::new(0);
 static DOOMED_SURVIVED: Shared<bool> = Shared::new(false);
 static BLOCKED_RAN: Shared<bool> = Shared::new(false);
+/// Newcomers that have run this round.
+static NEW_RUNS: Shared<u8> = Shared::new(0);
 
 /// SAFETY: call once, before interrupts are enabled.
 pub unsafe fn spawn(serial: Uart0) {
@@ -129,6 +137,12 @@ extern "C" fn doomed() -> ! {
         sched::delete(DOOMED);
         DOOMED_SURVIVED.set(true);
     }
+}
+
+extern "C" fn newcomer() -> ! {
+    NEW_RUNS.set(NEW_RUNS.get() + 1);
+    sched::delete(sched::current());
+    unreachable!()
 }
 
 extern "C" fn blocked() -> ! {
@@ -244,6 +258,29 @@ fn deleted() -> (bool, bool) {
     (gone, kept)
 }
 
+/// (two newcomers took the deleted slots with fresh stacks, a third found none, they ran
+/// at their priority, one above `driver` ran at once, how long the first `create` took).
+#[inline(never)]
+fn created() -> (bool, bool, bool, bool, u32) {
+    NEW_RUNS.set(0);
+    // Below `driver`: they wait for its sleep, so their stacks are as `create` left them.
+    let start = tick::stamp();
+    let a = sched::create(1, newcomer);
+    let us = tick::elapsed_us(start);
+    let b = sched::create(1, newcomer);
+    let none = sched::create(1, newcomer).is_none();
+    let fresh = a == Some(DOOMED)
+        && b == Some(BLOCKED)
+        && sched::stack_used(DOOMED) == sched::FRAME
+        && sched::stack_used(BLOCKED) == sched::FRAME
+        && NEW_RUNS.get() == 0;
+    sleep(20); // they share 5 ms slices with `busy`
+    let ran = NEW_RUNS.get() == 2;
+    let c = sched::create(3, newcomer);
+    let at_once = c == Some(DOOMED) && NEW_RUNS.get() == 3;
+    (fresh, none, ran, at_once, us)
+}
+
 extern "C" fn driver() -> ! {
     // SAFETY: only this task prints.
     let serial = unsafe { (*&raw mut SERIAL).as_mut() }.unwrap();
@@ -257,6 +294,7 @@ extern "C" fn driver() -> ! {
         let (stopped, on) = busy_task();
         let (back, passed, handed) = mutex_waiter();
         let (gone, kept) = deleted();
+        let (fresh, none, later, at_once, create_us) = created();
         ufmt::uwriteln!(
             serial,
             "suspend: a notified task waited for resume {}, then ran at once {} after {} us",
@@ -283,6 +321,12 @@ extern "C" fn driver() -> ! {
             serial,
             "suspend: a deleted task stayed gone {}, a give past a deleted waiter stayed in the semaphore {}",
             yes(gone), yes(kept)
+        )
+        .unwrap_infallible();
+        ufmt::uwriteln!(
+            serial,
+            "suspend: new tasks took deleted tasks' slots with fresh stacks {}, a third found none {}, they ran at their priority {}, one above the caller ran at once {}, create took {} us",
+            yes(fresh), yes(none), yes(later), yes(at_once), create_us
         )
         .unwrap_infallible();
         sleep(500);

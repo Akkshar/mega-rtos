@@ -142,7 +142,7 @@ STOPPED = re.compile(r"watchdog test: worker stops checking in at t=(\d+) ms")
 WDT_NOTE = re.compile(r"watchdog reset: task (\d+) missed its check-in \(deadline tick (\d+), noticed at (\d+)\)")
 WDT_PERIOD_MS = 200  # src/watchdog_test.rs: worker's period
 WDT_LOOK_MS = 100  # src/watchdog.rs CHECK_EVERY: the most a missed deadline can go unnoticed
-# src/suspend.rs prints these six lines each round; each yes/no is a check of its own.
+# src/suspend.rs prints these seven lines each round; each yes/no is a check of its own.
 SUSPEND_ROUNDS = 3
 SUSPEND_LINES = [
     ("notify", re.compile(r"suspend: a notified task waited for resume (yes|no), then ran at once (yes|no) after (\d+) us"), [
@@ -169,6 +169,13 @@ SUSPEND_LINES = [
     ("delete", re.compile(r"suspend: a deleted task stayed gone (yes|no), a give past a deleted waiter stayed in the semaphore (yes|no)"), [
         "delete: a task that deleted itself never runs again",
         "delete: a deleted waiter takes no give",
+    ]),
+    ("create", re.compile(r"suspend: new tasks took deleted tasks' slots with fresh stacks (yes|no), a third found none (yes|no), "
+                          r"they ran at their priority (yes|no), one above the caller ran at once (yes|no), create took (\d+) us"), [
+        "create: a new task takes a deleted task's slot, on a fresh stack",
+        "create: finds no slot when every one is taken",
+        "create: a new task below the caller runs once the caller waits",
+        "create: a new task above the caller runs before create returns",
     ]),
 ]
 INVERSION = re.compile(
@@ -478,7 +485,9 @@ def check_suspend(lines):
     found = {key: [m for m in map(rx.search, lines) if m] for key, rx, _ in SUSPEND_LINES}
     rounds = min((len(rows) for rows in found.values()), default=0)
     wake = [int(m[3]) for m in found["notify"]]
-    metrics = {"rounds": rounds, "resume_wake_us": [min(wake), max(wake)] if wake else None}
+    create = [int(m[5]) for m in found["create"]]
+    metrics = {"rounds": rounds, "resume_wake_us": [min(wake), max(wake)] if wake else None,
+               "create_us": [min(create), max(create)] if create else None}
     checks = booted(lines, "suspend")
     checks[f"at least {SUSPEND_ROUNDS} rounds"] = rounds >= SUSPEND_ROUNDS
     for key, _, names in SUSPEND_LINES:

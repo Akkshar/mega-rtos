@@ -1470,3 +1470,70 @@ fn suspending_idle_is_caught() {
     run(&mut s, 1);
     unsafe { s.suspend(IDLE) };
 }
+
+// --- reusing a deleted task's slot ---------------------------------------------------
+
+#[test]
+fn free_slot_finds_deleted_and_unused_slots_but_not_idle() {
+    let mut s: Sched<6> = Sched::new();
+    s.add(IDLE, 0);
+    s.add(1, 2);
+    s.add(2, 2);
+    assert_eq!(s.free_slot(), Some(3), "never added");
+    s.add(3, 1);
+    s.add(4, 1);
+    s.add(5, 1);
+    assert_eq!(s.free_slot(), None);
+    run(&mut s, 1);
+    assert!(!unsafe { s.suspend(4) });
+    assert_eq!(s.free_slot(), None, "suspended isn't free");
+    assert!(!unsafe { s.delete(2) });
+    assert_eq!(s.free_slot(), Some(2));
+}
+
+#[test]
+fn a_reused_slot_runs_at_its_new_priority() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    run(&mut s, 1);
+    assert!(!unsafe { s.delete(2) });
+    s.reuse(2, 3);
+    assert!(s.suspended(2), "until its stack is ready");
+    assert_eq!(s.free_slot(), None, "taken");
+    assert_ne!(s.pick(), 2, "but it doesn't run");
+    assert!(unsafe { s.resume(2) }, "outranks the caller");
+    assert_eq!((s.prio[2], s.base_prio[2], s.pick()), (3, 3, 2));
+}
+
+#[test]
+fn a_reused_slot_keeps_nothing_of_the_deleted_task() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    run(&mut s, 2);
+    unsafe { s.notify(2, 0b100) };
+    assert_eq!(unsafe { s.notify_wait(0b1) }, None, "waits for bit 0, bit 2 pending");
+    unsafe { s.block(s.notify_waiting.as_ptr().add(2) as *const ()) };
+    run(&mut s, 1);
+    assert!(!unsafe { s.delete(2) });
+    unsafe { s.notify(2, 0b10) }; // to the deleted task
+    s.reuse(2, 1);
+    assert!(!unsafe { s.resume(2) });
+    assert!(s.wants[2].is_null() && s.waiting_on[2].is_null() && !s.timed[2] && s.notify_waiting[2] == 0);
+    run(&mut s, 2);
+    assert_eq!(unsafe { s.notify_wait(0b110) }, None, "no bits from before: the new task waits");
+}
+
+#[test]
+#[should_panic(expected = "that slot isn't free")]
+fn a_live_slot_cant_be_reused() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    run(&mut s, 1);
+    s.reuse(3, 1);
+}
+
+#[test]
+fn reuse_before_the_first_switch_asks_for_none() {
+    let mut s = sched([1, 2, 1, 1, 1]);
+    assert!(!unsafe { s.delete(3) });
+    s.reuse(3, 4);
+    assert!(!unsafe { s.resume(3) });
+    assert_eq!(s.pick(), 3);
+}

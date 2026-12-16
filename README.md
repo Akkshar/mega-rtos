@@ -32,6 +32,7 @@ inheritance](#after-the-uart-priority-inheritance) and [model-based random tests
 | Event groups: wait for any or all of a set of bits | `xEventGroupWaitBits()` | `EventGroup` |
 | Software timers, one-shot or periodic, run by a daemon task | `xTimerCreate()`, the timer service task | `timers::Timer` |
 | [Suspend, resume and delete](#suspend-resume-and-delete) a task, itself included | `vTaskSuspend()`, `vTaskResume()`, `vTaskDelete()` | `suspend()`, `resume()`, `delete()` |
+| [Create a task at run time](#a-stack-pool-new-tasks-in-deleted-tasks-slots) in a deleted task's slot | `xTaskCreate()` after a `vTaskDelete()` | `create()` |
 | A timeout on every blocking call | the `xTicksToWait` argument | `take_timeout()`, `lock_timeout()`, `receive_timeout()`, … |
 | Calls from interrupts; the switch they cause waits for a software interrupt | `xSemaphoreGiveFromISR()` and friends, `portYIELD_FROM_ISR()` (PendSV on a Cortex-M) | `give_from_isr()`, `send_from_isr()`, `set_from_isr()`, `notify_from_isr()`, `Timer::start_from_isr()`; INT6 |
 | Tickless idle | `configUSE_TICKLESS_IDLE` | the idle task stretches Timer1's period |
@@ -67,7 +68,7 @@ The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % s
 
 ## How it's tested
 
-- **Unit tests** (101) of the scheduler's logic, which lives in its own crate without any hardware
+- **Unit tests** (106) of the scheduler's logic, which lives in its own crate without any hardware
   code and runs on the PC: [the kernel crate](#the-kernel-crate).
 - **Model-based random tests**: random sequences of task calls, ticks and interrupts drive that
   crate the way the firmware does, and after every step its whole state is compared with a small
@@ -75,7 +76,7 @@ The board is a clone whose ceramic resonator runs the CPU at 15.87 MHz, 0.80 % s
   crate on purpose, the unit tests catch all 109 and the model tests 105
   ([details](#model-based-random-tests)).
 - **On the board** (`hil.yml`): a self-hosted runner with the Mega attached builds seven firmware
-  images, flashes each one and makes 101 checks of what it prints. Each number has a gate a little
+  images, flashes each one and makes 105 checks of what it prints. Each number has a gate a little
   above what the board measures now, so a change that makes it a few percent slower fails the run.
 - **Logic analyser**: `tools/la.py` turns a sigrok capture into tick jitter, interrupt latency, a task
   timeline and switch times ([measuring](#measuring-m6-and-testing-m7)).
@@ -321,7 +322,7 @@ Each milestone ends with a number you measured, not just "it works".
   | bench | round trip min ≤ 650 cycles, slowest round ≤ 970, semaphore take+give ≤ 50, mutex lock+unlock ≤ 70, queue send+receive ≤ 100, notify+wait ≤ 115 | 605, 895, 35, 48, 81, 93 |
   | inversion | `high` waits ≥ 15 000 µs behind the semaphore (the scenario still shows the inversion), ≤ 2 300 µs behind the mutex; with a 1 ms timeout it gives up ≤ 1 100 µs after asking ([timeouts](#blocking-with-a-timeout)) | 22 676, 2 184, 1 032 |
   | demo | busy ≤ 2 %, worst wake after a send ≤ 180 µs ([why 180](#software-timers)), ≤ 30 ticks/s, key → `shell` running ≤ 100 µs | 1.2 %, 148 µs, 26, 68 µs |
-  | suspend | no timing gate: 12 checks that each call does what it should, in three or more rounds ([suspend, resume and delete](#suspend-resume-and-delete)) | 52 µs from `resume` to the resumed task |
+  | suspend | no timing gate: 16 checks that each call does what it should, in three or more rounds ([suspend, resume and delete](#suspend-resume-and-delete), [`create`](#a-stack-pool-new-tasks-in-deleted-tasks-slots)) | 52 µs from `resume` to the resumed task, 172 µs for `create` |
   | prims | a notify wakes a higher-priority waiter ≤ 64 µs; a 10 ms timer's callback ≤ 120 µs after its tick; a give from an interrupt gets its waiter running ≤ 90 µs after it, a set its first waiter ≤ 130 µs; 10 checks that each feature does what it should ([notifications, event groups and timers](#task-notifications-event-groups-and-software-timers)), 4 for the [recursive mutex](#locking-it-again-a-recursive-mutex), 4 for the [stream buffer](#stream-buffers), 3 that `now()` is right after interrupt wakes inside a tickless stretch ([the fix](#now-behind-after-a-cut-fixed-2026-12-10)), and 6 more for the calls from an interrupt ([from an interrupt](#giving-setting-and-starting-timers-from-an-interrupt)) | 52 µs, 96 µs, 76 µs, 112 µs |
   | overflow | halts with the report on the first dive that reaches the guard, and prints nothing after it | stack 314 → 317 B |
 
@@ -1897,7 +1898,8 @@ a task whose job is done.
   in the middle of its work carries on from that instruction.
 - `delete(id)`: the task is gone for good. It leaves whatever it was waiting for, and the
   [task watchdog](#a-task-watchdog) stops watching it. A mutex it holds is never released, so
-  delete a task only when it holds none. Stacks are static, so the memory isn't reused.
+  delete a task only when it holds none. Its slot and stack go to the next task that
+  [`create`](#a-stack-pool-new-tasks-in-deleted-tasks-slots) starts.
 
 A suspended task that the watchdog watches stops checking in, and the watchdog restarts the board.
 `unwatch` it first (only the task itself can).
@@ -1928,6 +1930,49 @@ that doesn't take the lent priority back fails that one check.
 
 The mutexes' checks for a suspended task cost the other images 28 to 86 bytes of flash. The
 context switch didn't change.
+
+## A stack pool: new tasks in deleted tasks' slots
+
+In FreeRTOS, `vTaskDelete` gives the task's stack back to the heap, and a later `xTaskCreate` can
+use that memory. There is no heap here: every task's 320-byte stack is a fixed part of `STACKS`, set
+aside at build time. So those stacks are the pool, and `create(prio, entry)` starts a new task in a
+slot that is free, either because its task was deleted or because no task was spawned in it. It
+returns the new task's id, or `None` if every slot is taken.
+
+**How it works.** The kernel already marks a free slot: its base priority is 0, which only the idle
+task has otherwise. `free_slot` finds the lowest such slot, and `reuse` gives it to the new task.
+`delete` already took the old task out of every wait and off the sleeper list, so all `reuse` clears
+is notification bits, which other tasks can still send to a deleted task. Then the firmware paints
+the stack again and builds the first frame, the same code `spawn` runs at boot. It also resets the
+slot's run-time count, so `top` shows the new task's share from zero.
+
+`create` takes 172 µs on the board. About 110 µs of that is painting the stack: `memset` stores two
+bytes per 11-cycle pass, 1 760 cycles for 320 bytes. That is too long to keep interrupts off, since
+every interrupt would wait for it. So `reuse` leaves the new task suspended: the slot is taken, but
+nothing can run on its stack. The painting then runs with interrupts on, and a `resume` at the end
+starts the task. If the new task outranks the caller, it runs before `create` returns.
+
+A mutex is the one thing a slot can't be cleared of. Mutexes record their owner as a slot number,
+and the kernel has no list of them. If a deleted task held one, the new task in its slot owns it.
+This is one more reason to delete only a task that holds no mutex, and the model test never reuses
+such a slot.
+
+**Tests.** Five unit tests, and a `create` step in the [model test](#model-based-random-tests): it
+fills a deleted task's slot with a task at a random priority, 109 times over the seeds. The first
+`reuse` reset nine per-task fields. Taken out one at a time, seven of those resets changed no test's
+result, and an eighth failed only a unit test that read the field itself: `delete` or the task's
+next wait already sets them, so the eight went. Without the reset of the notification bits, or with
+the new task Ready rather than suspended, both a unit test and the model test fail.
+
+**On the board.** The suspend image's driver task now also creates two tasks below its own priority
+each round. They must take the slots of the two tasks deleted earlier, with stacks that hold only
+their 38-byte first frame, and a third `create` must find no slot. They must run once the driver
+sleeps, and each deletes itself. A task created above the driver must run before `create` returns.
+All four checks passed in each of 7 rounds, and the first `create` took 172 µs every time.
+
+The kernel's two new calls are only linked into an image that calls `create`. The demo, inversion,
+overflow, prims and watchdog images are byte for byte what they were, and the benchmark images are
+the same size.
 
 ## Clean timing windows in the benchmark
 

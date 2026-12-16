@@ -235,6 +235,8 @@ struct Seen {
     /// Resumes that took a mutex freed while the task was suspended.
     freed: u32,
     deletes: u32,
+    /// New tasks in a deleted task's slot.
+    creates: u32,
 }
 
 struct World {
@@ -575,8 +577,15 @@ impl World {
                 self.resume(t);
             }
             20 => {
-                // Rarely, as a deleted task stays gone for the rest of the run; a mutex
-                // holder rarer still, as what it holds stays held.
+                // A deleted task's slot goes to a new task, unless the deleted task holds a
+                // mutex: the new one would then own it.
+                if let Some(t) = self.s.free_slot() {
+                    if !self.m.owner.contains(&Some(t)) && self.rng.chance(50) {
+                        return self.create(t);
+                    }
+                }
+                // Rarely, as a deleted task stays gone until a new task takes its slot; a
+                // mutex holder rarer still, as what it holds stays held.
                 let t = self.some_task();
                 let holds = self.m.owner.contains(&Some(t));
                 if self.rng.chance(10) && (!holds || self.rng.chance(20)) {
@@ -889,6 +898,19 @@ impl World {
         self.note(format!("delete t{t} -> {flag}"));
         self.seen.deletes += 1;
         self.switch_after_stopping("delete", t, flag);
+    }
+
+    fn create(&mut self, t: usize) {
+        assert!(self.m.gone[t], "only a deleted task's slot is free");
+        let prio = 1 + self.rng.below(4) as u8;
+        // Suspended until its stack is ready, as `resume` then finds it.
+        self.m.gone[t] = false;
+        self.m.base[t] = prio;
+        self.m.notified[t] = 0;
+        self.s.reuse(t, prio);
+        self.note(format!("create t{t} at {prio}"));
+        self.seen.creates += 1;
+        self.resume(t);
     }
 
     fn bytes(&self, first: u8, len: usize) -> Vec<u8> {
@@ -1312,12 +1334,13 @@ fn random_runs_match_the_model() {
         all.suspends += s.suspends;
         all.freed += s.freed;
         all.deletes += s.deletes;
+        all.creates += s.creates;
     }
     println!("{all:?}");
     // The full run must reach every case; a single replayed seed needn't.
     if seeds().count() >= 100 {
         assert!(all.blocked.iter().all(|&b| b >= 100), "too few blocked calls of some kind: {all:?}");
-        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped, all.relocks, all.cut, all.suspends, all.deletes];
+        let floors = [all.timeouts, all.mutex_timeouts, all.handovers, all.lent, all.chains, all.switches, all.dropped, all.relocks, all.cut, all.suspends, all.deletes, all.creates];
         // Rare: a mutex's every waiter suspended, its release, and a resume before a lock.
         assert!(all.freed >= 10, "a freed mutex is barely ever handed over by resume: {all:?}");
         assert!(floors.iter().all(|&n| n >= 50), "a case is barely reached: {all:?}");
