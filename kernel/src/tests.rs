@@ -1522,6 +1522,18 @@ fn a_reused_slot_keeps_nothing_of_the_deleted_task() {
 }
 
 #[test]
+fn a_reused_slot_does_not_get_the_deleted_tasks_event_result() {
+    let mut s = sched([2, 1, 1, 1, 1]);
+    let (old, new) = (EventGroup::new(), EventGroup::new());
+    assert_eq!(wait_bits(&mut s, 2, &old, 0b1, 0), None);
+    assert!(!set_bits(&mut s, 1, &old, 0b1), "woken, with its result saved");
+    assert!(!unsafe { s.delete(2) }); // before it ran again
+    s.reuse(2, 1);
+    assert!(!unsafe { s.resume(2) });
+    assert_eq!(wait_bits(&mut s, 2, &new, 0b10, 0), None, "nothing is set: the new task waits");
+}
+
+#[test]
 #[should_panic(expected = "that slot isn't free")]
 fn a_live_slot_cant_be_reused() {
     let mut s = sched([1, 2, 1, 1, 1]);

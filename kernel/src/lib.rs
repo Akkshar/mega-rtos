@@ -776,11 +776,13 @@ impl<const N: usize> Sched<N> {
     /// on its stack while the firmware builds a fresh one; `resume` then starts it.
     ///
     /// `delete` already took the old task out of every wait and off the sleeper list, and
-    /// each wait sets its other fields afresh. Only notification bits are left over: other
-    /// tasks can still notify a deleted task.
+    /// each wait sets its other fields afresh. Two things are left over: notification bits,
+    /// as other tasks can still notify a deleted task, and the event result `set_bits` saved
+    /// for a task that was deleted before it ran again.
     pub fn reuse(&mut self, t: usize, prio: u8) {
         assert!(t != IDLE && self.base_prio[t] == 0, "that slot isn't free");
         self.notify_bits[t] = 0;
+        self.wait_flags[t] = 0; // a result `set_bits` saved for the old task (`event::GOT`)
         self.add(t, prio); // Ready, its own priority `prio`; asserts that isn't 0
         self.prio[t] = 0; // suspended until `resume`
     }
