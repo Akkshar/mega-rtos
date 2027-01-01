@@ -47,6 +47,24 @@ CI has no format or lint step.
 - Codex reviews pull requests: by itself where the owner has switched that on, otherwise when the owner comments `@codex review`. If your tool can watch a pull request, watch the one you opened.
 - When Codex (`chatgpt-codex-connector`) reports findings on your pull request, check each one against the code. Fix the ones that are right, push to the same branch, and reply there saying why you skipped any others. Stop after three rounds. Never merge.
 
+### Who does what
+
+- **Antigravity (Gemini) leads, and does the visual work.** It takes the owner's request, hands out the parts, keeps track and reports back. Screens, layouts and images it makes itself, and checks them in a browser.
+- **Claude plans and builds.** It writes the plan and the code, runs the tests and prepares the pull request.
+- **Codex helps plan, and reviews.** It checks the plan before the work starts and the code before the owner merges. It suggests fixes. Claude makes them, or Antigravity for visual work.
+
+If the owner opens a thread with one agent for a task, that agent does it. Small fixes don't need a lead.
+
+### If you lead
+
+- Hand work over with T3 Code's `delegate_task`. The other agent sees only what you send: the owner's words unchanged, the paths, what done looks like, and what it may not do.
+- For more than a small fix: Claude plans, Codex checks the plan, Claude answers each point. Show the owner the plan, and wait for a yes before anyone builds.
+- Pass plans and reviews on word for word. Don't edit files while another agent works in the same worktree.
+- One code review per change, always fresh: on the pull request if there is one, otherwise as a new Codex task with the request and the diff. Leave out the discussion about the plan.
+- You watch the pull request, because an agent you started can't. Give Codex's findings to the agent that wrote the code. It may push the fixes to that pull request.
+- Report failed tests and open points as they are. Check what you can yourself before you say that it works.
+- Only the owner can approve a push, a merge, a release or a payment. A yes from another agent does not count.
+
 ## Code Review Rules
 - Flag a switch or interrupt path that can resume a task through `reti`. On this chip, `ret` into `reti` into an instruction that writes the I flag crashed the board. Restore SREG and end in `ret`; ask for a switch from a handler through INT6. Read "The bench reset bug" in `README.md`.
 - Flag changes to `src/` hot paths that claim no timing cost without board numbers. `build.yml` only builds the firmware. Timing gates run only in the manual `hil.yml` run, so say that it is still to be run.
