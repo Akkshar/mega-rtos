@@ -2075,6 +2075,8 @@ cargo build --release --features bench-preempt && cp target/avr-none/release/meg
 cargo build --release --features inversion && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
 cargo build --release --features prims && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
 cargo build --release --features watchdog && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-watchdog.elf
+cargo build --release --features suspend && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-suspend.elf
+cargo build --release --features pid && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-pid.elf
 
 # Flash the demo and open the serial console at 57600 baud: t = top, h = help
 cargo run --release
@@ -2086,6 +2088,8 @@ uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rto
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-prims.elf --mode prims
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-watchdog.elf --mode watchdog  # sends h: one restart
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-suspend.elf --mode suspend
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-pid.elf --mode pid  # reads for 36 s: two passes
 
 # Logic analyser: 2 s at 4 MHz, then tick jitter, real clock, ISR latency, task timeline,
 # awake time, wake-ups/s and the gaps between tick interrupts (tickless idle stretches them)
