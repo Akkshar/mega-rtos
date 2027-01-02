@@ -2073,6 +2073,7 @@ cargo build --release --features bench && cp target/avr-none/release/mega-rtos.e
 cargo build --release --features bench-detail   # bench plus next_task/pick timings (a few cycles slower)
 cargo build --release --features bench-preempt && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-preempt.elf
 cargo build --release --features inversion && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-inversion.elf
+cargo build --release --features overflow && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-overflow.elf
 cargo build --release --features prims && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-prims.elf
 cargo build --release --features watchdog && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-watchdog.elf
 cargo build --release --features suspend && cp target/avr-none/release/mega-rtos.elf target/fw/mega-rtos-suspend.elf
@@ -2086,6 +2087,7 @@ uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rto
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-bench.elf --mode bench
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-preempt.elf --mode preempt  # banner only
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-inversion.elf --mode inversion
+uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-overflow.elf --mode overflow  # leaves the board halted
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-prims.elf --mode prims
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-watchdog.elf --mode watchdog  # sends h: one restart
 uv run --no-project --with pyserial python tools/hil.py --elf target/fw/mega-rtos-suspend.elf --mode suspend
