@@ -58,6 +58,7 @@ If the owner opens a thread with one agent for a task, that agent does it. Small
 ### If you lead
 
 - Hand work over with T3 Code's `delegate_task`. The other agent sees only what you send: the owner's words unchanged, the paths, what done looks like, and what it may not do.
+- Set `target.options` for every agent you start, also when the owner doesn't mention it: `{"reasoningEffort":"high"}` for Codex, `{"effort":"xhigh"}` for Claude, `{"thought_level":"xhigh"}` for Antigravity. Your own effort does not carry over to another provider: without this, Codex runs on low.
 - For more than a small fix: Claude plans, Codex checks the plan, Claude answers each point. Show the owner the plan, and wait for a yes before anyone builds.
 - Pass plans and reviews on word for word. Don't edit files while another agent works in the same worktree.
 - One code review per change, always fresh: on the pull request if there is one, otherwise as a new Codex task with the request and the diff. Leave out the discussion about the plan.
